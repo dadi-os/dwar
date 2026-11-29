@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Iterator
 
 from config import ChatEndpoint, get_config
 from errors import DwarError, TransportError
@@ -17,6 +18,7 @@ from inference.types import (
     CreateResult,
     DescribeResult,
     EmbedResult,
+    StreamDelta,
     TranscribeResult,
 )
 from prompts import agent_prompt_block, describe_instruction
@@ -25,13 +27,24 @@ from logutil import caller_var, log_extra, request_id_var
 logger = logging.getLogger("dwar")
 
 
-def _log_inference(route: str, provider: str, model: str, started: float, **fields: object) -> None:
-    """Emit one `inference` line per served call: who asked, which model, what it cost."""
+def _log_inference(
+    route: str,
+    provider: str,
+    model: str,
+    started: float,
+    *,
+    request_id: str | None = None,
+    caller: str | None = None,
+    **fields: object,
+) -> None:
+    """Emit one `inference` line per served call: who asked, which model, what it cost.
+    `request_id` and `caller` default to the request being served; a stream passes the ones it
+    captured when it opened, since its body is read outside the request's context."""
     logger.info(
         "inference",
         extra=log_extra(
-            request_id=request_id_var.get(),
-            caller=caller_var.get(),
+            request_id=request_id if request_id is not None else request_id_var.get(),
+            caller=caller if caller is not None else caller_var.get(),
             route=route,
             provider=provider,
             model=model,
@@ -162,6 +175,58 @@ def _logged_chat(
         **response.usage.model_dump(),
     )
     return response
+
+
+def stream_agent(request: ChatRequest) -> Iterator[StreamDelta | ChatResponse]:
+    """Stream one agent-loop chat turn: `complete_agent`, relayed as it is generated."""
+    return _logged_stream("chat.agent", get_config().chat.agent, request, agent_prompt_block())
+
+
+def stream_text(request: ChatRequest) -> Iterator[StreamDelta | ChatResponse]:
+    """Stream one chat turn with the caller's system prompt only: `complete_text`, relayed."""
+    return _logged_stream("chat.complete", get_config().chat.complete, request, None)
+
+
+def _logged_stream(
+    route: str,
+    endpoint: ChatEndpoint,
+    request: ChatRequest,
+    agent_block: str | None,
+) -> Iterator[StreamDelta | ChatResponse]:
+    """Open the endpoint's provider stream now, with the same retries as a plain call, so every
+    failure to open is an ordinary HTTP error; return the iterator of its deltas, which ends with
+    the normalized response and logs the call's usage. A failure after it opened raises from the
+    iterator and is not retried: deltas already went out. Only Anthropic endpoints stream; any
+    other provider is `501 streaming_unsupported`, never a silent non-streaming call."""
+    if endpoint.provider != "anthropic":
+        raise DwarError(501, "streaming_unsupported", f"{route} streaming is not supported on {endpoint.provider}")
+    adapter = _chat_adapter(endpoint)
+    request_id, caller = request_id_var.get(), caller_var.get()
+    started = time.perf_counter()
+    stream = _with_retry(lambda: adapter.stream(request, agent_block))
+
+    def relay() -> Iterator[StreamDelta | ChatResponse]:
+        try:
+            yield from stream
+            response = stream.response
+            if response is None:
+                raise DwarError(502, "provider", "the provider stream ended without a message")
+            _log_inference(
+                route,
+                endpoint.provider,
+                endpoint.model,
+                started,
+                request_id=request_id,
+                caller=caller,
+                stop_reason=response.stop_reason,
+                provider_stop_reason=response.provider_stop_reason,
+                **response.usage.model_dump(),
+            )
+            yield response
+        finally:
+            stream.close()
+
+    return relay()
 
 
 def embed(texts: list[str]) -> EmbedResult:

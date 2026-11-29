@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 import anthropic
@@ -17,10 +18,14 @@ from inference.types import (
     RedactedThinkingBlock,
     ResponseBlock,
     StopReason,
+    StreamDelta,
     TextBlock,
+    TextDelta,
     ThinkingBlock,
+    ThinkingDelta,
     Tool,
     ToolUseBlock,
+    ToolUseStart,
     Usage,
 )
 
@@ -67,6 +72,24 @@ class AnthropicAdapter:
     def complete(
         self, request: ChatRequest, agent_block: str | None
     ) -> ChatResponse:
+        try:
+            response = self._client.messages.create(**self._kwargs(request, agent_block))
+        except _PROVIDER_ERRORS as exc:
+            raise _mapped(exc) from exc
+        return _to_response(response)
+
+    def stream(self, request: ChatRequest, agent_block: str | None) -> AnthropicStream:
+        """stream opens the provider stream for one chat turn: the HTTP request is made here, so a
+        failure to open raises the same errors as `complete` (and is retried the same way), and the
+        returned stream yields deltas once it is open."""
+        manager = self._client.messages.stream(**self._kwargs(request, agent_block))
+        try:
+            opened = manager.__enter__()
+        except _PROVIDER_ERRORS as exc:
+            raise _mapped(exc) from exc
+        return AnthropicStream(manager, opened)
+
+    def _kwargs(self, request: ChatRequest, agent_block: str | None) -> dict[str, Any]:
         system: list[dict[str, Any]] = [{"type": "text", "text": request.system}]
         if agent_block is not None:
             system.append({"type": "text", "text": agent_block})
@@ -83,62 +106,122 @@ class AnthropicAdapter:
         if request.tools:
             kwargs["tools"] = [_to_tool(tool) for tool in request.tools]
             kwargs["tool_choice"] = {"type": request.tool_choice}
+        return kwargs
 
+
+class AnthropicStream:
+    """One open Anthropic stream: iterating yields its thinking and text deltas and tool call
+    starts in provider order; once exhausted, `response` is the normalized turn, the same one
+    `complete` returns. A provider failure while streaming raises a Dwar error (TransportError
+    for a retryable one); it is never retried here, since deltas already went out. `close` ends
+    the provider connection and is safe to call more than once."""
+
+    def __init__(self, manager: Any, stream: Any) -> None:
+        self._manager = manager
+        self._stream = stream
+        self._closed = False
+        self.response: ChatResponse | None = None
+
+    def __iter__(self) -> Iterator[StreamDelta]:
         try:
-            response = self._client.messages.create(**kwargs)
-        except anthropic.RateLimitError as exc:
-            raise TransportError(429, "rate_limit", str(exc)) from exc
-        except anthropic.APITimeoutError as exc:
-            raise TransportError(504, "upstream_timeout", str(exc)) from exc
-        except anthropic.APIConnectionError as exc:
-            raise TransportError(502, "upstream_unreachable", str(exc)) from exc
-        except anthropic.APIStatusError as exc:
-            if exc.status_code == 429:
-                raise TransportError(429, "rate_limit", str(exc)) from exc
-            if exc.status_code in (408, 504):
-                raise TransportError(504, "upstream_timeout", str(exc)) from exc
-            if exc.status_code >= 500:
-                raise TransportError(502, "provider", str(exc)) from exc
-            raise DwarError(502, "provider", str(exc)) from exc
-        except httpx2.TimeoutException as exc:
-            raise TransportError(504, "upstream_timeout", str(exc)) from exc
-        except httpx2.RequestError as exc:
-            raise TransportError(502, "upstream_unreachable", str(exc)) from exc
+            for event in self._stream:
+                delta = _to_delta(event)
+                if delta is not None:
+                    yield delta
+            self.response = _to_response(self._stream.get_final_message())
+        except _PROVIDER_ERRORS as exc:
+            raise _mapped(exc, streaming=True) from exc
 
-        content: list[ResponseBlock] = []
-        for block in response.content:
-            if block.type == "thinking":
-                content.append(
-                    ThinkingBlock(type="thinking", thinking=block.thinking, signature=block.signature)
-                )
-            elif block.type == "redacted_thinking":
-                content.append(RedactedThinkingBlock(type="redacted_thinking", data=block.data))
-            elif block.type == "text":
-                content.append(TextBlock(type="text", text=block.text))
-            elif block.type == "tool_use":
-                content.append(
-                    ToolUseBlock(
-                        type="tool_use",
-                        id=block.id,
-                        name=block.name,
-                        input=dict(block.input) if block.input is not None else {},
-                    )
-                )
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._manager.__exit__(None, None, None)
 
-        stop = _STOP_REASONS.get(response.stop_reason or "", "error")
-        usage = response.usage
-        return ChatResponse(
-            provider="anthropic",
-            content=content,
-            stop_reason=stop,
-            provider_stop_reason=response.stop_reason,
-            usage=Usage(
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                cache_read_input_tokens=usage.cache_read_input_tokens or 0,
-                cache_creation_input_tokens=usage.cache_creation_input_tokens or 0,
-            ),
+
+def _to_delta(event: Any) -> StreamDelta | None:
+    """_to_delta is the relayed form of one raw stream event: a thinking or text delta, or the
+    start of a tool call; None for every other event (signatures, tool input JSON, message
+    bookkeeping), which reach the caller only in the final response."""
+    if event.type == "content_block_delta":
+        if event.delta.type == "thinking_delta":
+            return ThinkingDelta(type="thinking", index=event.index, text=event.delta.thinking)
+        if event.delta.type == "text_delta":
+            return TextDelta(type="text", index=event.index, text=event.delta.text)
+        return None
+    if event.type == "content_block_start" and event.content_block.type == "tool_use":
+        return ToolUseStart(
+            type="tool_use", index=event.index, id=event.content_block.id, name=event.content_block.name
         )
+    return None
+
+
+_PROVIDER_ERRORS = (anthropic.APIError, httpx2.TimeoutException, httpx2.RequestError)
+"""What the SDK and its transport raise for a failed call; anything else is a bug and propagates."""
+
+
+def _mapped(exc: Exception, *, streaming: bool = False) -> DwarError | TransportError:
+    """_mapped is the Dwar error for a provider failure: TransportError when a retry may help,
+    DwarError when it cannot. An error event inside an open stream (status 200 on the SDK's
+    error, e.g. overloaded) is a retryable provider failure."""
+    if isinstance(exc, anthropic.RateLimitError):
+        return TransportError(429, "rate_limit", str(exc))
+    if isinstance(exc, anthropic.APITimeoutError):
+        return TransportError(504, "upstream_timeout", str(exc))
+    if isinstance(exc, anthropic.APIConnectionError):
+        return TransportError(502, "upstream_unreachable", str(exc))
+    if isinstance(exc, anthropic.APIStatusError):
+        if exc.status_code == 429:
+            return TransportError(429, "rate_limit", str(exc))
+        if exc.status_code in (408, 504):
+            return TransportError(504, "upstream_timeout", str(exc))
+        if exc.status_code >= 500 or (streaming and exc.status_code < 400):
+            return TransportError(502, "provider", str(exc))
+        return DwarError(502, "provider", str(exc))
+    if isinstance(exc, httpx2.TimeoutException):
+        return TransportError(504, "upstream_timeout", str(exc))
+    if isinstance(exc, httpx2.RequestError):
+        return TransportError(502, "upstream_unreachable", str(exc))
+    if streaming:
+        return TransportError(502, "provider", str(exc))
+    return DwarError(502, "provider", str(exc))
+
+
+def _to_response(response: Any) -> ChatResponse:
+    """_to_response normalizes one Anthropic message into Dwar's turn, keeping block order."""
+    content: list[ResponseBlock] = []
+    for block in response.content:
+        if block.type == "thinking":
+            content.append(
+                ThinkingBlock(type="thinking", thinking=block.thinking, signature=block.signature)
+            )
+        elif block.type == "redacted_thinking":
+            content.append(RedactedThinkingBlock(type="redacted_thinking", data=block.data))
+        elif block.type == "text":
+            content.append(TextBlock(type="text", text=block.text))
+        elif block.type == "tool_use":
+            content.append(
+                ToolUseBlock(
+                    type="tool_use",
+                    id=block.id,
+                    name=block.name,
+                    input=dict(block.input) if block.input is not None else {},
+                )
+            )
+
+    stop = _STOP_REASONS.get(response.stop_reason or "", "error")
+    usage = response.usage
+    return ChatResponse(
+        provider="anthropic",
+        content=content,
+        stop_reason=stop,
+        provider_stop_reason=response.stop_reason,
+        usage=Usage(
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cache_read_input_tokens=usage.cache_read_input_tokens or 0,
+            cache_creation_input_tokens=usage.cache_creation_input_tokens or 0,
+        ),
+    )
 
 
 def _with_breakpoints(messages: list[Message]) -> list[dict[str, Any]]:

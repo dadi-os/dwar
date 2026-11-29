@@ -128,6 +128,36 @@ class ChatResponse(_Model):
     mapped to `stop_reason`; logged on the inference line, never part of the HTTP contract."""
 
 
+class ThinkingDelta(_Model):
+    """A piece of a thinking block as the provider streams it (Anthropic: the summarized text)."""
+
+    type: Literal["thinking"]
+    index: int
+    """The content block it belongs to, in the final response's order."""
+    text: str
+
+
+class TextDelta(_Model):
+    """A piece of a text block as the provider streams it."""
+
+    type: Literal["text"]
+    index: int
+    text: str
+
+
+class ToolUseStart(_Model):
+    """A tool call begins; its input arrives only in the final response."""
+
+    type: Literal["tool_use"]
+    index: int
+    id: str
+    name: str
+
+
+StreamDelta = Annotated[ThinkingDelta | TextDelta | ToolUseStart, Field(discriminator="type")]
+"""What a chat stream relays before its final response."""
+
+
 class EmbedResult(_Model):
     embeddings: list[list[float]]
     dimensions: int

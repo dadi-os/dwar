@@ -1,6 +1,6 @@
 # Dwar
 
-Stateless inference gateway for dadi. It takes a request, calls a model provider, returns a normalized response, and keeps nothing. Hath calls `/chat/agent` for an agent's tool loop and `/chat/complete` for context-free calls (its router, one-shots); Nas helpers and Yaad call the rest. It lives on the private mesh and must never be published to a host interface.
+Stateless inference gateway for dadi. It takes a request, calls a model provider, returns a normalized response (or relays the provider's stream of it), and keeps nothing. Hath calls `/chat/agent/stream` for an agent's tool loop and `/chat/complete` for context-free calls (its router, one-shots); Nas helpers and Yaad call the rest. It lives on the private mesh and must never be published to a host interface.
 
 ## Dependencies
 
@@ -74,6 +74,7 @@ HTTP errors: `{ "error": { "type": "<code>", "message": "..." } }`.
 | `upstream_unreachable` | Provider connection failure after retries |
 | `rate_limit` | Provider 429 after retries |
 | `provider` | Non-retryable provider error |
+| `streaming_unsupported` | A `/stream` route on an endpoint whose provider has no stream adapter (501) |
 
 See nas README for the shared infra catalog.
 
@@ -84,6 +85,8 @@ See nas README for the shared infra catalog.
 | `GET` | `/health` | |
 | `POST` | `/chat/agent` | Claude Haiku 5.5, effort `xhigh` |
 | `POST` | `/chat/complete` | Claude Haiku 5.5, effort `high` |
+| `POST` | `/chat/agent/stream` | `/chat/agent`, relayed as Server-Sent Events |
+| `POST` | `/chat/complete/stream` | `/chat/complete`, relayed as Server-Sent Events |
 | `POST` | `/embed` | OpenAI text-embedding-3-small |
 | `POST` | `/image/describe` | Gemini 3.6 Flash |
 | `POST` | `/image/create` | Gemini 3.1 Flash Image |
@@ -143,6 +146,20 @@ Response:
 ```
 
 `stop_reason`: `end_turn` | `tool_use` | `max_tokens` | `error`. `content` keeps the provider's block order: thinking (Anthropic adaptive thinking requested with `display: "summarized"`, since current Claude models return empty thinking text by default; or Gemini thought summaries), text and tool calls, in one turn. On Anthropic, the last message block is a five-minute prompt-cache breakpoint, so an agent loop resending its history pays cache-read price for everything up to the previous step; the system prompt (its last block: the agent prompt on `/chat/agent`, `system` alone on `/chat/complete`) and the `cache_breakpoint` turn are one-hour breakpoints, so the next loop reads the tools, the system and its shared transcript instead of rewriting them; a request has at most three breakpoints, under Anthropic's limit of four. `input_tokens` counts only the uncached remainder.
+
+### Chat streams
+
+`/chat/agent/stream` and `/chat/complete/stream` take the same body, validation and `X-Dadi-Caller` as their plain routes, which are unchanged. Dwar opens the provider stream before it answers, with the same bounded retries, so every failure to open is the plain route's HTTP error. Once open it answers `200 text/event-stream` (with `X-Request-Id`) and relays, as `event: <name>` / `data: <json>`:
+
+| event | data |
+| --- | --- |
+| `thinking` | `{ "index", "text" }`: a piece of summarized thinking (nothing beyond what `display: "summarized"` returns) |
+| `text` | `{ "index", "text" }`: a piece of text |
+| `tool_use` | `{ "index", "id", "name" }`: a tool call starts; its input comes only in `message` |
+| `message` | the plain route's response body; the last event of a stream that worked |
+| `error` | `{ "error": { "type", "message" }, "status" }`: a failure after the stream opened, with the code and HTTP status the plain route would have used; the last event, no `message` follows, and Dwar does not retry it |
+
+`index` is the block's position in `message.content`. A stream logs one `inference` line, like a plain call, when its `message` is sent. Only Anthropic endpoints stream (`inference/anthropic.py` `AnthropicStream`); an endpoint on any other provider is `501 streaming_unsupported`, never a silent plain call. When the caller disconnects Dwar stops relaying; whether the provider stops generating is best-effort.
 
 ### Embed
 
