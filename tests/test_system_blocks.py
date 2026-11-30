@@ -1,4 +1,4 @@
-"""Behavior tests for the chat request's `effort` and block-list `system` (no network)."""
+"""Behavior tests for the chat request's block-list `system` and the configured effort (no network)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from fastapi.testclient import TestClient
 from config import get_config
 from inference.anthropic import AnthropicAdapter
 from inference.types import ChatRequest, ChatResponse, TextBlock, Usage
-from prompts import agent_prompt_block
 
 MESSAGES = [{"role": "user", "content": "hi"}]
 ONE_HOUR = {"type": "ephemeral", "ttl": "1h"}
@@ -23,24 +22,23 @@ def _request(**fields) -> ChatRequest:
 
 
 def test_a_plain_string_renders_as_before() -> None:
-    kwargs = _adapter("xhigh")._kwargs(_request(system="sys"), None)
+    kwargs = _adapter("xhigh")._kwargs(_request(system="sys"))
     assert kwargs["system"] == [{"type": "text", "text": "sys", "cache_control": ONE_HOUR}]
 
-    empty = _adapter("xhigh")._kwargs(_request(system=""), None)
+    empty = _adapter("xhigh")._kwargs(_request(system=""))
     assert empty["system"] == [{"type": "text", "text": ""}]
 
 
-def test_complete_with_the_doctrine_as_a_cached_block_is_exactly_the_old_agent_call() -> None:
-    hath_system = "system.md\n\ncharter\n\nlineage\n\ndirectory"
-    old = _adapter(get_config().chat.agent.effort)._kwargs(_request(system=hath_system), agent_prompt_block())
-    new = _adapter(get_config().chat.complete.effort)._kwargs(
-        _request(system=[{"type": "text", "text": hath_system}, {"type": "text", "text": agent_prompt_block(), "cache": True}]),
-        None,
+def test_an_agent_step_renders_as_the_removed_agent_route_did() -> None:
+    """Hath's agent step, [its system, its doctrine (cache)], renders as /chat/agent rendered that
+    system with agent.txt: the doctrine last with the one-hour entry, at the configured effort xhigh."""
+    endpoint = get_config().chat.complete
+    kwargs = _adapter(endpoint.effort)._kwargs(
+        _request(system=[{"type": "text", "text": "hath system"}, {"type": "text", "text": "doctrine", "cache": True}])
     )
-    assert new == old
-    assert new["output_config"] == {"effort": "xhigh"}, "the chat endpoint's configured effort"
-    assert get_config().chat.agent.model == get_config().chat.complete.model
-    assert get_config().chat.agent.max_tokens == get_config().chat.complete.max_tokens
+    assert kwargs["system"] == [{"type": "text", "text": "hath system"}, {"type": "text", "text": "doctrine", "cache_control": ONE_HOUR}]
+    assert kwargs["output_config"] == {"effort": "xhigh"}
+    assert (endpoint.model, endpoint.max_tokens) == ("claude-haiku-5-5", 32768), "the model and budget the agent route used"
 
 
 def test_marked_blocks_get_the_one_hour_entry_and_unmarked_lists_cache_their_last_block() -> None:
@@ -52,14 +50,13 @@ def test_marked_blocks_get_the_one_hour_entry_and_unmarked_lists_cache_their_las
                 {"type": "text", "text": "tail"},
             ]
         ),
-        None,
     )
     assert marked["system"] == [
         {"type": "text", "text": "shared", "cache_control": ONE_HOUR},
         {"type": "text", "text": "own", "cache_control": ONE_HOUR},
         {"type": "text", "text": "tail"},
     ]
-    unmarked = _adapter("high")._kwargs(_request(system=[{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]), None)
+    unmarked = _adapter("high")._kwargs(_request(system=[{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]))
     assert unmarked["system"] == [{"type": "text", "text": "a"}, {"type": "text", "text": "b", "cache_control": ONE_HOUR}]
 
 
@@ -95,7 +92,7 @@ def test_system_blocks_reach_the_adapter_and_the_inference_line_records_the_conf
     seen: list[ChatRequest] = []
 
     class _Adapter:
-        def complete(self, request: ChatRequest, agent_block: str | None) -> ChatResponse:
+        def complete(self, request: ChatRequest) -> ChatResponse:
             seen.append(request)
             return ChatResponse(
                 provider="anthropic",

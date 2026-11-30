@@ -21,7 +21,7 @@ from inference.types import (
     StreamDelta,
     TranscribeResult,
 )
-from prompts import agent_prompt_block, describe_instruction
+from prompts import describe_instruction
 from logutil import caller_var, log_extra, request_id_var
 
 logger = logging.getLogger("dwar")
@@ -145,26 +145,22 @@ def _with_retry(call):
             time.sleep(delay)
 
 
-def complete_agent(request: ChatRequest) -> ChatResponse:
-    """Run one agent-loop chat turn on the agent model, with Dwar's agent prompt ahead of the caller's system prompt."""
-    return _logged_chat("chat.agent", get_config().chat.agent, request, agent_prompt_block())
 
 
 def complete_text(request: ChatRequest) -> ChatResponse:
-    """Run chat with the caller's system prompt only — no Dwar agent prompt."""
-    return _logged_chat("chat.complete", get_config().chat.complete, request, None)
+    """Run one chat turn: the caller's system is the whole instruction."""
+    return _logged_chat("chat.complete", get_config().chat.complete, request)
 
 
 def _logged_chat(
     route: str,
     endpoint: ChatEndpoint,
     request: ChatRequest,
-    agent_block: str | None,
 ) -> ChatResponse:
     """Run one chat call with retries on the endpoint's provider and log its usage."""
     adapter = _chat_adapter(endpoint)
     started = time.perf_counter()
-    response = _with_retry(lambda: adapter.complete(request, agent_block))
+    response = _with_retry(lambda: adapter.complete(request))
     _log_inference(
         route,
         endpoint.provider,
@@ -178,21 +174,15 @@ def _logged_chat(
     return response
 
 
-def stream_agent(request: ChatRequest) -> Iterator[StreamDelta | ChatResponse]:
-    """Stream one agent-loop chat turn: `complete_agent`, relayed as it is generated."""
-    return _logged_stream("chat.agent", get_config().chat.agent, request, agent_prompt_block())
-
-
 def stream_text(request: ChatRequest) -> Iterator[StreamDelta | ChatResponse]:
-    """Stream one chat turn with the caller's system prompt only: `complete_text`, relayed."""
-    return _logged_stream("chat.complete", get_config().chat.complete, request, None)
+    """Stream one chat turn: `complete_text`, relayed as it is generated."""
+    return _logged_stream("chat.complete", get_config().chat.complete, request)
 
 
 def _logged_stream(
     route: str,
     endpoint: ChatEndpoint,
     request: ChatRequest,
-    agent_block: str | None,
 ) -> Iterator[StreamDelta | ChatResponse]:
     """Open the endpoint's provider stream now, with the same retries as a plain call, so every
     failure to open is an ordinary HTTP error; return the iterator of its deltas, which ends with
@@ -204,7 +194,7 @@ def _logged_stream(
     adapter = _chat_adapter(endpoint)
     request_id, caller = request_id_var.get(), caller_var.get()
     started = time.perf_counter()
-    stream = _with_retry(lambda: adapter.stream(request, agent_block))
+    stream = _with_retry(lambda: adapter.stream(request))
 
     def relay() -> Iterator[StreamDelta | ChatResponse]:
         try:

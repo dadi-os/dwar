@@ -6,7 +6,7 @@ from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 
 from errors import DwarError, TransportError
-from inference import complete_agent, complete_text, stream_agent, stream_text
+from inference import complete_text, stream_text
 from inference.types import ChatRequest as InternalChatRequest
 from inference.types import ChatResponse as InternalChatResponse
 from inference.types import StreamDelta
@@ -25,19 +25,9 @@ def _to_http(response: InternalChatResponse) -> ChatResponse:
     return ChatResponse.model_validate(response.model_dump(exclude={"provider_stop_reason"}))
 
 
-@router.post("/agent", response_model=ChatResponse)
-def agent(body: ChatRequest) -> ChatResponse:
-    return _to_http(complete_agent(_to_internal(body)))
-
-
 @router.post("/complete", response_model=ChatResponse)
 def complete(body: ChatRequest) -> ChatResponse:
     return _to_http(complete_text(_to_internal(body)))
-
-
-@router.post("/agent/stream")
-def agent_stream(body: ChatRequest) -> StreamingResponse:
-    return _sse(stream_agent(_to_internal(body)))
 
 
 @router.post("/complete/stream")

@@ -18,11 +18,6 @@ def _load(name: str) -> str:
     return text
 
 
-def agent_prompt_block() -> str:
-    """The system block Dwar prepends on /chat/agent (`prompts/agent.txt`)."""
-    return _load("agent.txt")
-
-
 def describe_instruction() -> str:
     """The default image describe instruction (`prompts/describe.txt`)."""
     return _load("describe.txt")

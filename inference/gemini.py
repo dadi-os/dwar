@@ -89,12 +89,8 @@ class GeminiAdapter:
         except httpx.RequestError as exc:
             raise TransportError(502, "upstream_unreachable", str(exc)) from exc
 
-    def complete(
-        self, request: ChatRequest, agent_block: str | None
-    ) -> ChatResponse:
+    def complete(self, request: ChatRequest) -> ChatResponse:
         parts = [genai_types.Part.from_text(text=text) for text, _ in request.system_texts()]
-        if agent_block is not None:
-            parts.append(genai_types.Part.from_text(text=agent_block))
         config_kwargs: dict[str, Any] = {
             "system_instruction": genai_types.Content(parts=parts),
             "max_output_tokens": self._max_tokens,

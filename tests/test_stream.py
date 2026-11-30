@@ -61,10 +61,11 @@ class _FakeStream:
 class _FakeAdapter:
     def __init__(self, streams: list) -> None:
         self.streams = streams
-        self.opened: list[str | None] = []
+        self.opened: list = []
+        """The system of each request opened."""
 
-    def stream(self, request: ChatRequest, agent_block: str | None):
-        self.opened.append(agent_block)
+    def stream(self, request: ChatRequest):
+        self.opened.append(request.system)
         next_stream = self.streams.pop(0)
         if isinstance(next_stream, Exception):
             raise next_stream
@@ -109,7 +110,7 @@ def test_agent_stream_relays_deltas_and_ends_with_the_plain_body(
     _use(monkeypatch, adapter)
     caplog.set_level("INFO", logger="dwar")
 
-    response = client.post("/chat/agent/stream", json=BODY, headers={"X-Request-Id": "req-s1"})
+    response = client.post("/chat/complete/stream", json=BODY, headers={"X-Request-Id": "req-s1"})
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
@@ -120,30 +121,31 @@ def test_agent_stream_relays_deltas_and_ends_with_the_plain_body(
     assert events[3][1] == {"index": 2, "id": "tu_1", "name": "read_file"}
     message = events[-1][1]
     assert message == json.loads(FINAL.model_dump_json(exclude={"provider_stop_reason"}))
-    assert adapter.opened[0] is not None and "send_message" in adapter.opened[0]
+    assert adapter.opened == ["sys"]
     assert stream.closed == 1
 
     lines = [r for r in caplog.records if r.getMessage() == "inference"]
     assert len(lines) == 1
-    assert (lines[0].route, lines[0].caller, lines[0].request_id) == ("chat.agent", "tests/stream", "req-s1")
+    assert (lines[0].route, lines[0].caller, lines[0].request_id) == ("chat.complete", "tests/stream", "req-s1")
     assert (lines[0].output_tokens, lines[0].cache_read_input_tokens) == (9, 100)
 
 
-def test_complete_stream_passes_no_agent_block(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_complete_stream_passes_system_blocks_through(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     adapter = _FakeAdapter([_FakeStream([])])
     _use(monkeypatch, adapter)
 
-    response = client.post("/chat/complete/stream", json=BODY)
+    blocks = [{"type": "text", "text": "own"}, {"type": "text", "text": "doctrine", "cache": True}]
+    response = client.post("/chat/complete/stream", json={**BODY, "system": blocks})
 
     assert [name for name, _ in _events(response.text)] == ["message"]
-    assert adapter.opened == [None]
+    assert [(block.text, block.cache) for block in adapter.opened[0]] == [("own", False), ("doctrine", True)]
 
 
 def test_failure_to_open_is_retried_then_an_http_error(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     adapter = _FakeAdapter([TransportError(502, "upstream_unreachable", "down")] * 3)
     _use(monkeypatch, adapter)
 
-    response = client.post("/chat/agent/stream", json=BODY)
+    response = client.post("/chat/complete/stream", json=BODY)
 
     assert response.status_code == 502
     assert response.json()["error"]["type"] == "upstream_unreachable"
@@ -154,7 +156,7 @@ def test_open_retry_recovers(client: TestClient, monkeypatch: pytest.MonkeyPatch
     adapter = _FakeAdapter([TransportError(429, "rate_limit", "slow"), _FakeStream(DELTAS[:1])])
     _use(monkeypatch, adapter)
 
-    response = client.post("/chat/agent/stream", json=BODY)
+    response = client.post("/chat/complete/stream", json=BODY)
 
     assert [name for name, _ in _events(response.text)] == ["thinking", "message"]
     assert len(adapter.opened) == 2
@@ -168,7 +170,7 @@ def test_failure_mid_stream_is_one_error_event_and_no_message(
     _use(monkeypatch, adapter)
     caplog.set_level("INFO", logger="dwar")
 
-    response = client.post("/chat/agent/stream", json=BODY)
+    response = client.post("/chat/complete/stream", json=BODY)
 
     events = _events(response.text)
     assert [name for name, _ in events] == ["thinking", "thinking", "error"]
@@ -180,16 +182,16 @@ def test_failure_mid_stream_is_one_error_event_and_no_message(
 
 
 def test_stream_validates_like_the_plain_route(client: TestClient) -> None:
-    response = client.post("/chat/agent/stream", json={**BODY, "model": "x"})
+    response = client.post("/chat/complete/stream", json={**BODY, "model": "x"})
     assert response.status_code == 422
     assert response.json()["error"]["type"] == "invalid_request"
 
-    missing_caller = TestClient(client.app).post("/chat/agent/stream", json=BODY)
+    missing_caller = TestClient(client.app).post("/chat/complete/stream", json=BODY)
     assert missing_caller.status_code == 422
 
 
 def test_stream_without_key_is_provider_unconfigured(client: TestClient) -> None:
-    response = client.post("/chat/agent/stream", json=BODY)
+    response = client.post("/chat/complete/stream", json=BODY)
     assert response.status_code == 503
     assert response.json()["error"]["type"] == "provider_unconfigured"
 
@@ -280,7 +282,9 @@ def test_anthropic_stream_maps_raw_events_and_normalizes_the_final_message() -> 
     ]
     manager = _Manager(_SdkStream(events))
     seen: dict = {}
-    stream = _adapter(manager, seen).stream(_request(), "agent block")
+    stream = _adapter(manager, seen).stream(
+        ChatRequest.model_validate({**BODY, "system": [{"type": "text", "text": "sys"}, {"type": "text", "text": "agent block", "cache": True}]})
+    )
 
     deltas = list(stream)
 
@@ -307,18 +311,18 @@ def _status_error(status: int) -> anthropic.APIStatusError:
 def test_anthropic_stream_open_errors_map_like_the_plain_call() -> None:
     adapter = _adapter(_Manager(fail=_status_error(529)), {})
     with pytest.raises(TransportError) as retryable:
-        adapter.stream(_request(), None)
+        adapter.stream(_request())
     assert (retryable.value.status_code, retryable.value.type) == (502, "provider")
 
     adapter = _adapter(_Manager(fail=_status_error(400)), {})
     with pytest.raises(DwarError) as final:
-        adapter.stream(_request(), None)
+        adapter.stream(_request())
     assert (final.value.status_code, final.value.type) == (502, "provider")
 
 
 def test_anthropic_error_event_mid_stream_is_retryable_provider_failure() -> None:
     manager = _Manager(_SdkStream([], fail=_status_error(200)))
-    stream = _adapter(manager, {}).stream(_request(), None)
+    stream = _adapter(manager, {}).stream(_request())
 
     with pytest.raises(TransportError) as failed:
         list(stream)

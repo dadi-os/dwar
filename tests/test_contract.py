@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
-import re
 
 import pytest
 from fastapi.testclient import TestClient
 
 from config import get_config
-from prompts import agent_prompt_block, describe_instruction
+from prompts import describe_instruction
 
 
 @pytest.fixture()
@@ -37,21 +36,6 @@ def test_embed_empty_texts_invalid_request(client: TestClient) -> None:
     assert body["error"]["type"] == "invalid_request"
 
 
-def test_agent_without_key_provider_unconfigured(client: TestClient) -> None:
-    response = client.post(
-        "/chat/agent",
-        json={
-            "system": "sys",
-            "tool_choice": "auto",
-            "messages": [{"role": "user", "content": "hi"}],
-        },
-    )
-    assert response.status_code == 503
-    body = response.json()
-    assert body["error"]["type"] == "provider_unconfigured"
-    assert "ANTHROPIC_API_KEY" in body["error"]["message"]
-
-
 def test_complete_without_key_provider_unconfigured(client: TestClient) -> None:
     response = client.post(
         "/chat/complete",
@@ -76,21 +60,10 @@ def test_embed_without_key_provider_unconfigured(client: TestClient) -> None:
 
 
 def test_prompts_nonempty() -> None:
-    assert agent_prompt_block()
     assert describe_instruction()
 
 
-def test_agent_prompt_is_a_single_loop_prompt() -> None:
-    text = agent_prompt_block()
-    for tool in ("send_message", "yield"):
-        assert tool in text
-    assert "wait(" not in text
-    assert "earlier steps sit in their place in time; what arrived since your last step comes after them" in text
-    for absent in ("route_message", "router", "lane", "process", "steer_work", "hand_off", "create_attachment", "expects_reply"):
-        assert not re.search(rf"\b{absent}\b", text), absent
-
-
-@pytest.mark.parametrize("path", ["/chat/work", "/chat/process"])
+@pytest.mark.parametrize("path", ["/chat/work", "/chat/process", "/chat/agent", "/chat/agent/stream"])
 def test_retired_chat_routes_are_gone(client: TestClient, path: str) -> None:
     response = client.post(
         path,
@@ -101,7 +74,7 @@ def test_retired_chat_routes_are_gone(client: TestClient, path: str) -> None:
 
 def test_message_lane_field_is_rejected(client: TestClient) -> None:
     response = client.post(
-        "/chat/agent",
+        "/chat/complete",
         json={
             "system": "sys",
             "tool_choice": "auto",
@@ -112,14 +85,12 @@ def test_message_lane_field_is_rejected(client: TestClient) -> None:
 
 
 def _fake_chat_adapter(seen: dict[str, object]):
-    """Chat adapter stub that records the agent prompt and returns fixed usage including cache tokens."""
+    """Chat adapter stub that records the request and returns fixed usage including cache tokens."""
     from inference.types import ChatRequest, ChatResponse, TextBlock, Usage
 
     class _Adapter:
-        def complete(
-            self, request: ChatRequest, agent_block: str | None
-        ) -> ChatResponse:
-            seen["agent_block"] = agent_block
+        def complete(self, request: ChatRequest) -> ChatResponse:
+            seen["request"] = request
             return ChatResponse(
                 provider="gemini",
                 content=[TextBlock(type="text", text="ok")],
@@ -136,7 +107,7 @@ def _fake_chat_adapter(seen: dict[str, object]):
     return _Adapter()
 
 
-def test_complete_text_passes_no_agent_block(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_complete_text_passes_the_callers_request_as_is(monkeypatch: pytest.MonkeyPatch) -> None:
     from inference import complete_text
     from inference.types import ChatRequest
     from logutil import caller_var, request_id_var
@@ -157,14 +128,12 @@ def test_complete_text_passes_no_agent_block(monkeypatch: pytest.MonkeyPatch) ->
         )
     )
     assert response.stop_reason == "end_turn"
-    assert "agent_block" in seen
-    assert seen["agent_block"] is None
+    assert seen["request"].system == "sys"
 
 
 def test_config_loads() -> None:
     get_config.cache_clear()
     cfg = get_config()
-    assert cfg.chat.agent.provider == "anthropic"
     assert cfg.chat.complete.provider == "anthropic"
     assert cfg.embed.dimensions > 0
     assert cfg.retry.attempts >= 1
@@ -322,7 +291,7 @@ def test_gemini_empty_malformed_turn_maps_to_error_and_keeps_raw_reason() -> Non
         messages=[{"role": "user", "content": "relay the report"}],
     )
 
-    response = adapter.complete(request, None)
+    response = adapter.complete(request)
 
     assert response.content == []
     assert response.stop_reason == "error"
@@ -370,7 +339,7 @@ def test_anthropic_caches_history_and_reports_cache_usage() -> None:
         }
     )
 
-    response = adapter.complete(request, "agent doctrine")
+    response = adapter.complete(request)
 
     messages = sent["messages"]
     assert messages[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
@@ -423,7 +392,7 @@ def test_anthropic_keeps_a_long_lived_entry_on_the_cache_breakpoint_turn() -> No
         }
     )
 
-    adapter.complete(request, "agent doctrine")
+    adapter.complete(request)
 
     hour = {"type": "ephemeral", "ttl": "1h"}
     assert sent["system"][-1]["cache_control"] == hour
@@ -433,7 +402,7 @@ def test_anthropic_keeps_a_long_lived_entry_on_the_cache_breakpoint_turn() -> No
     assert messages[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
 
 
-def test_anthropic_caches_the_system_prompt_for_a_request_with_no_agent_block() -> None:
+def test_anthropic_caches_a_plain_system_prompt() -> None:
     from types import SimpleNamespace
 
     from inference.anthropic import AnthropicAdapter
@@ -468,7 +437,7 @@ def test_anthropic_caches_the_system_prompt_for_a_request_with_no_agent_block() 
         }
     )
 
-    adapter.complete(request, None)
+    adapter.complete(request)
 
     hour = {"type": "ephemeral", "ttl": "1h"}
     assert sent["system"] == [{"type": "text", "text": "helper charter", "cache_control": hour}]
@@ -481,7 +450,7 @@ def test_anthropic_caches_the_system_prompt_for_a_request_with_no_agent_block() 
 
 def test_chat_rejects_more_than_one_cache_breakpoint(client: TestClient) -> None:
     response = client.post(
-        "/chat/agent",
+        "/chat/complete",
         json={
             "system": "sys",
             "tool_choice": "auto",

@@ -49,7 +49,7 @@ def test_anthropic_returns_thinking_text_and_tool_in_one_turn() -> None:
         }
     )
 
-    response = adapter.complete(request, "agent prompt")
+    response = adapter.complete(request)
 
     assert sent["tool_choice"] == {"type": "auto"}
     assert sent["thinking"] == {"type": "adaptive", "display": "summarized"}
@@ -91,7 +91,7 @@ def test_anthropic_replays_own_thinking_and_turns_gemini_turns_into_text() -> No
         }
     )
 
-    adapter.complete(request, "agent prompt")
+    adapter.complete(request)
 
     messages = sent["messages"]
     assert [m["role"] for m in messages] == ["user", "assistant", "user", "assistant", "user"]
@@ -128,7 +128,7 @@ def test_anthropic_keeps_thinking_leading_its_turn_after_other_assistant_text() 
         }
     )
 
-    adapter.complete(request, "agent prompt")
+    adapter.complete(request)
 
     messages = sent["messages"]
     assert [m["role"] for m in messages] == ["user", "assistant", "user", "assistant", "user"]

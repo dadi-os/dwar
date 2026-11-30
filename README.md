@@ -17,18 +17,18 @@ dwar/
   config.py           models, budgets and limits in code; keys from env
   logutil.py          JSON logging (nas contract)
   errors.py           DwarError / TransportError
-  prompts.py          prompt loaders (agent prompt, image describe instruction)
+  prompts.py          prompt loader (image describe instruction)
   inference/          provider adapters
   routers/v1/         HTTP routes + schemas
-  prompts/            prompt text (agent.txt, describe.txt)
+  prompts/            prompt text (describe.txt)
   tests/              pytest behavior suite
 ```
 
-The tool names in `prompts/agent.txt` are those of hath's agent tool set (`hath/src/runtime/tool-set.ts`); hath's own tests check its prompts, so keep this file in step by hand when a tool is renamed.
+Dwar holds no agent prompt: Hath sends its agent doctrine (`hath/prompts/agent.md`) as a cached system block of each agent step.
 
 ## Config vs env
 
-`config.py` holds every model ID (chat endpoints `chat.agent` and `chat.complete`), token limit, Anthropic effort level, size cap, retry and timeout as constants. Changing a model or an effort is a push to Dwar; nothing on the box overrides them.
+`config.py` holds every model ID (the chat endpoint `chat.complete`), token limit, Anthropic effort level, size cap, retry and timeout as constants. Changing a model or an effort is a push to Dwar; nothing on the box overrides them.
 
 `.env` holds provider keys only: `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`. Host/port come from Nas.
 
@@ -60,7 +60,7 @@ Concurrency cancels superseded runs on the same ref.
 
 Logs follow the nas JSON contract (`time`, `level`, `service=dwar`, `msg`, plus `code`, `request_id`, request summary fields). Uvicorn access logs and the provider SDKs' per-call info lines (`httpx`, `google_genai`) are off; one structured `request` line per call is emitted instead (healthy `/health` probes are not logged).
 
-Every served inference call also emits one `inference` line: `caller`, `route` (`chat.agent`, `chat.complete`, `embed`, `image.describe`, `image.create`, `speech.transcribe`), `provider`, `model`, `effort` (chat), `duration_ms`, `request_id`, and the call's cost fields (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `stop_reason`; `audio_seconds` for speech). Prompt and response content are never logged. Dwar stays stateless — cost reporting is a LogQL query over these lines in Loki.
+Every served inference call also emits one `inference` line: `caller`, `route` (`chat.complete`, `embed`, `image.describe`, `image.create`, `speech.transcribe`), `provider`, `model`, `effort` (chat), `duration_ms`, `request_id`, and the call's cost fields (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `stop_reason`; `audio_seconds` for speech). Prompt and response content are never logged. Dwar stays stateless — cost reporting is a LogQL query over these lines in Loki.
 
 Every route except `/health` requires `X-Dadi-Caller` naming the service and actor that pays for the call (`hath/<agent id>`, `hath/router`, `yaad/ingest`, …); missing or blank is `invalid_request` (422).
 
@@ -83,9 +83,7 @@ See nas README for the shared infra catalog.
 | Method | Path | Model |
 | --- | --- | --- |
 | `GET` | `/health` | |
-| `POST` | `/chat/agent` | deprecated: `/chat/complete` plus `prompts/agent.txt`, effort `xhigh` |
 | `POST` | `/chat/complete` | Claude Haiku 5.5, effort `xhigh` |
-| `POST` | `/chat/agent/stream` | deprecated: `/chat/agent`, relayed as Server-Sent Events |
 | `POST` | `/chat/complete/stream` | `/chat/complete`, relayed as Server-Sent Events |
 | `POST` | `/embed` | OpenAI text-embedding-3-small |
 | `POST` | `/image/describe` | Gemini 3.6 Flash |
@@ -98,7 +96,7 @@ Unknown top-level fields are a 422. There is no model, effort, temperature, or p
 
 ### Chat
 
-`/chat/complete` sends the caller's `system` as the whole instruction. `/chat/agent` and `/chat/agent/stream` are **deprecated** and go once Hath sends its agent steps to `/chat/complete/stream`: they append Dwar's agent prompt (`prompts/agent.txt`) to `system` as a last, cached block at effort `xhigh`, which a `/chat/complete` request with `system: [{type: "text", text: <system>}, {type: "text", text: <agent prompt>, cache: true}]` reproduces exactly (`tests/test_system_blocks.py`).
+`/chat/complete` is the one chat route: the caller's `system` is the whole instruction. The former `/chat/agent` routes (Dwar's `agent.txt` appended as a last cached block, effort `xhigh`) are gone; Hath sends the same request as `system: [{type: "text", text: <system>}, {type: "text", text: <agent doctrine>, cache: true}]`, and the chat endpoint's configured effort is `xhigh`.
 
 Effort is Dwar's, not the caller's: `config.py` sets one effort for the chat endpoint, `xhigh`, the agent loop's, so agent steps are unchanged. Yaad, Ghar, Nas's helpers and Hath's router, which ran at `high`, now run at `xhigh` too; if that costs too much latency or money it is a one-line change to `chat.complete` in `config.py`. The `inference` line records the configured effort.
 
@@ -153,7 +151,7 @@ Response:
 
 ### Chat streams
 
-`/chat/agent/stream` and `/chat/complete/stream` take the same body, validation and `X-Dadi-Caller` as their plain routes, which are unchanged. Dwar opens the provider stream before it answers, with the same bounded retries, so every failure to open is the plain route's HTTP error. Once open it answers `200 text/event-stream` (with `X-Request-Id`) and relays, as `event: <name>` / `data: <json>`:
+`/chat/complete/stream` takes the same body, validation and `X-Dadi-Caller` as `/chat/complete`, which is unchanged. Dwar opens the provider stream before it answers, with the same bounded retries, so every failure to open is the plain route's HTTP error. Once open it answers `200 text/event-stream` (with `X-Request-Id`) and relays, as `event: <name>` / `data: <json>`:
 
 | event | data |
 | --- | --- |

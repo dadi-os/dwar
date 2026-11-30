@@ -69,33 +69,31 @@ class AnthropicAdapter:
             timeout=timeout_seconds,
         )
 
-    def complete(
-        self, request: ChatRequest, agent_block: str | None
-    ) -> ChatResponse:
+    def complete(self, request: ChatRequest) -> ChatResponse:
         try:
-            response = self._client.messages.create(**self._kwargs(request, agent_block))
+            response = self._client.messages.create(**self._kwargs(request))
         except _PROVIDER_ERRORS as exc:
             raise _mapped(exc) from exc
         return _to_response(response)
 
-    def stream(self, request: ChatRequest, agent_block: str | None) -> AnthropicStream:
+    def stream(self, request: ChatRequest) -> AnthropicStream:
         """stream opens the provider stream for one chat turn: the HTTP request is made here, so a
         failure to open raises the same errors as `complete` (and is retried the same way), and the
         returned stream yields deltas once it is open."""
-        manager = self._client.messages.stream(**self._kwargs(request, agent_block))
+        manager = self._client.messages.stream(**self._kwargs(request))
         try:
             opened = manager.__enter__()
         except _PROVIDER_ERRORS as exc:
             raise _mapped(exc) from exc
         return AnthropicStream(manager, opened)
 
-    def _kwargs(self, request: ChatRequest, agent_block: str | None) -> dict[str, Any]:
+    def _kwargs(self, request: ChatRequest) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "model": self._model,
             "max_tokens": self._max_tokens,
             "thinking": {"type": "adaptive", "display": "summarized"},
             "output_config": {"effort": self._effort},
-            "system": _system(request, agent_block),
+            "system": _system(request),
             "messages": _with_breakpoints(_shape_history(request.messages)),
         }
         if request.tools:
@@ -104,14 +102,12 @@ class AnthropicAdapter:
         return kwargs
 
 
-def _system(request: ChatRequest, agent_block: str | None) -> list[dict[str, Any]]:
-    """_system renders the system blocks in order (the deprecated agent block last) with their
-    one-hour cache entries: every block the caller marked `cache`, or, when none is, the last block
-    if it has text. So a plain string renders as it always has, and
-    `[{text: S}, {text: A, cache: true}]` renders exactly as S did on /chat/agent with agent block A."""
+def _system(request: ChatRequest) -> list[dict[str, Any]]:
+    """_system renders the system blocks in order with their one-hour cache entries: every block the
+    caller marked `cache`, or, when none is, the last block if it has text. So a plain string renders
+    as it always has, and Hath's `[{text: S}, {text: doctrine, cache: true}]` renders as the removed
+    /chat/agent route rendered S with its agent prompt."""
     texts = request.system_texts()
-    if agent_block is not None:
-        texts.append((agent_block, False))
     system: list[dict[str, Any]] = [{"type": "text", "text": text} for text, _ in texts]
     marked = [index for index, (_, cache) in enumerate(texts) if cache]
     if not marked and system[-1]["text"]:

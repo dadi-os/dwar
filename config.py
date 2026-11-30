@@ -99,11 +99,10 @@ class Web(BaseModel):
 
 
 class Chat(BaseModel):
-    """The chat endpoints: agent (an agent's loop, with its tools), plus complete for
-    callers that bring their own system prompt (Nas's browser and terminal helpers,
-    Hath's router)."""
+    """The chat endpoint every caller uses (`/chat/complete`): Hath's agent steps (effort xhigh, its
+    agent doctrine as a cached system block), its router, Nas's helpers, Yaad and Ghar. A request's
+    `effort` overrides the endpoint's own."""
 
-    agent: ChatEndpoint
     complete: ChatEndpoint
 
 
@@ -129,7 +128,6 @@ class Config(BaseModel):
 
 
 CHAT = Chat(
-    agent=ChatEndpoint(provider="anthropic", model="claude-haiku-5-5", max_tokens=32768, effort="xhigh"),
     complete=ChatEndpoint(provider="anthropic", model="claude-haiku-5-5", max_tokens=32768, effort="xhigh"),
 )
 
