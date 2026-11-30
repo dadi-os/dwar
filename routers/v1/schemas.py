@@ -18,6 +18,7 @@ class _Contract(BaseModel):
 
 Provider = Literal["anthropic", "gemini"]
 ToolChoice = Literal["auto", "any"]
+Effort = Literal["high", "xhigh"]
 
 
 class TextBlock(_Contract):
@@ -83,6 +84,15 @@ class Message(_Contract):
     """
 
 
+class SystemBlock(_Contract):
+    """One block of a system prompt given as a list; `cache` marks the end of a prefix the caller
+    resends unchanged (Anthropic: a one-hour cache entry). With none marked, the last block is."""
+
+    type: Literal["text"]
+    text: str = Field(min_length=1)
+    cache: bool = False
+
+
 class Tool(_Contract):
     name: str
     description: str
@@ -97,16 +107,24 @@ class Usage(_Contract):
 
 
 class ChatRequest(_Contract):
-    system: str
+    system: str | list[SystemBlock]
+    """A plain string, or text blocks in order, at most two of them marked `cache`."""
     messages: list[Message]
     tools: list[Tool] = Field(default_factory=list)
     tool_choice: ToolChoice
     """auto lets the model think and write before (or instead of) a tool call; any
     forces a tool call on every turn and leaves no room to think.
     """
+    effort: Effort | None = None
+    """Anthropic thinking effort for this call (`high` or `xhigh`); left out is the endpoint's own."""
 
     @model_validator(mode="after")
     def check_block_roles(self) -> "ChatRequest":
+        if isinstance(self.system, list):
+            if not self.system:
+                raise ValueError("system must not be an empty list")
+            if sum(block.cache for block in self.system) > 2:
+                raise ValueError("at most 2 system blocks set cache")
         if sum(message.cache_breakpoint for message in self.messages) > 1:
             raise ValueError("at most one message sets cache_breakpoint")
         for message in self.messages:

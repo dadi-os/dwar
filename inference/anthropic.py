@@ -90,23 +90,35 @@ class AnthropicAdapter:
         return AnthropicStream(manager, opened)
 
     def _kwargs(self, request: ChatRequest, agent_block: str | None) -> dict[str, Any]:
-        system: list[dict[str, Any]] = [{"type": "text", "text": request.system}]
-        if agent_block is not None:
-            system.append({"type": "text", "text": agent_block})
-        if system[-1]["text"]:
-            system[-1]["cache_control"] = _LONG_LIVED
         kwargs: dict[str, Any] = {
             "model": self._model,
             "max_tokens": self._max_tokens,
             "thinking": {"type": "adaptive", "display": "summarized"},
-            "output_config": {"effort": self._effort},
-            "system": system,
+            "output_config": {"effort": request.effort or self._effort},
+            "system": _system(request, agent_block),
             "messages": _with_breakpoints(_shape_history(request.messages)),
         }
         if request.tools:
             kwargs["tools"] = [_to_tool(tool) for tool in request.tools]
             kwargs["tool_choice"] = {"type": request.tool_choice}
         return kwargs
+
+
+def _system(request: ChatRequest, agent_block: str | None) -> list[dict[str, Any]]:
+    """_system renders the system blocks in order (the deprecated agent block last) with their
+    one-hour cache entries: every block the caller marked `cache`, or, when none is, the last block
+    if it has text. So a plain string renders as it always has, and
+    `[{text: S}, {text: A, cache: true}]` renders exactly as S did on /chat/agent with agent block A."""
+    texts = request.system_texts()
+    if agent_block is not None:
+        texts.append((agent_block, False))
+    system: list[dict[str, Any]] = [{"type": "text", "text": text} for text, _ in texts]
+    marked = [index for index, (_, cache) in enumerate(texts) if cache]
+    if not marked and system[-1]["text"]:
+        marked = [len(system) - 1]
+    for index in marked:
+        system[index]["cache_control"] = _LONG_LIVED
+    return system
 
 
 class AnthropicStream:

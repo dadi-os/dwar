@@ -1,6 +1,6 @@
 # Dwar
 
-Stateless inference gateway for dadi. It takes a request, calls a model provider, returns a normalized response (or relays the provider's stream of it), and keeps nothing. Hath calls `/chat/agent/stream` for an agent's tool loop and `/chat/complete` for context-free calls (its router, one-shots); Nas helpers and Yaad call the rest. It lives on the private mesh and must never be published to a host interface.
+Stateless inference gateway for dadi. It takes a request, calls a model provider, returns a normalized response (or relays the provider's stream of it), and keeps nothing. Every chat caller uses `/chat/complete` (Hath's agent steps on `/chat/complete/stream` with `effort: "xhigh"` and its own agent doctrine as a cached system block; its router, Nas helpers, Yaad and Ghar on the plain route); the other routes serve embeddings, images, speech and web tools. It lives on the private mesh and must never be published to a host interface.
 
 ## Dependencies
 
@@ -60,7 +60,7 @@ Concurrency cancels superseded runs on the same ref.
 
 Logs follow the nas JSON contract (`time`, `level`, `service=dwar`, `msg`, plus `code`, `request_id`, request summary fields). Uvicorn access logs and the provider SDKs' per-call info lines (`httpx`, `google_genai`) are off; one structured `request` line per call is emitted instead (healthy `/health` probes are not logged).
 
-Every served inference call also emits one `inference` line: `caller`, `route` (`chat.agent`, `chat.complete`, `embed`, `image.describe`, `image.create`, `speech.transcribe`), `provider`, `model`, `duration_ms`, `request_id`, and the call's cost fields (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `stop_reason`; `audio_seconds` for speech). Prompt and response content are never logged. Dwar stays stateless — cost reporting is a LogQL query over these lines in Loki.
+Every served inference call also emits one `inference` line: `caller`, `route` (`chat.agent`, `chat.complete`, `embed`, `image.describe`, `image.create`, `speech.transcribe`), `provider`, `model`, `effort` (chat), `duration_ms`, `request_id`, and the call's cost fields (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `stop_reason`; `audio_seconds` for speech). Prompt and response content are never logged. Dwar stays stateless — cost reporting is a LogQL query over these lines in Loki.
 
 Every route except `/health` requires `X-Dadi-Caller` naming the service and actor that pays for the call (`hath/<agent id>`, `hath/router`, `yaad/ingest`, …); missing or blank is `invalid_request` (422).
 
@@ -83,9 +83,9 @@ See nas README for the shared infra catalog.
 | Method | Path | Model |
 | --- | --- | --- |
 | `GET` | `/health` | |
-| `POST` | `/chat/agent` | Claude Haiku 5.5, effort `xhigh` |
-| `POST` | `/chat/complete` | Claude Haiku 5.5, effort `high` |
-| `POST` | `/chat/agent/stream` | `/chat/agent`, relayed as Server-Sent Events |
+| `POST` | `/chat/agent` | deprecated: `/chat/complete` plus `prompts/agent.txt`, effort `xhigh` |
+| `POST` | `/chat/complete` | Claude Haiku 5.5, effort `high` unless the request sets `effort` |
+| `POST` | `/chat/agent/stream` | deprecated: `/chat/agent`, relayed as Server-Sent Events |
 | `POST` | `/chat/complete/stream` | `/chat/complete`, relayed as Server-Sent Events |
 | `POST` | `/embed` | OpenAI text-embedding-3-small |
 | `POST` | `/image/describe` | Gemini 3.6 Flash |
@@ -98,7 +98,7 @@ Unknown top-level fields are a 422. There is no model, temperature, or provider 
 
 ### Chat
 
-`/chat/agent` prepends Dwar's agent prompt (`prompts/agent.txt`) to `system`: the agent's loop does the job with its tools and sends its own messages. `/chat/complete` does not — the caller's `system` is the whole instruction.
+`/chat/complete` sends the caller's `system` as the whole instruction. `/chat/agent` and `/chat/agent/stream` are **deprecated** and go once Hath sends its agent steps to `/chat/complete/stream`: they append Dwar's agent prompt (`prompts/agent.txt`) to `system` as a last, cached block and default to effort `xhigh`, which a `/chat/complete` request with `system: [{type: "text", text: <system>}, {type: "text", text: <agent prompt>, cache: true}]` and `effort: "xhigh"` reproduces exactly (`tests/test_system_blocks.py`).
 
 Chat endpoints share this body:
 
@@ -115,9 +115,14 @@ Chat endpoints share this body:
       "input_schema": { "type": "object", "properties": {}, "required": [] }
     }
   ],
-  "tool_choice": "auto"
+  "tool_choice": "auto",
+  "effort": "high"
 }
 ```
+
+`system` is a string, or a list of text blocks sent in order: `[{ "type": "text", "text": "...", "cache": true }]` (non-empty text; at most two blocks set `cache`, so with the `cache_breakpoint` turn and the newest message a request stays within Anthropic's four breakpoints). A block with `cache: true` ends a prefix the caller resends unchanged across requests, and gets a one-hour cache entry; when no block is marked, the last block gets it if it has text, which is exactly how a plain string has always been sent. Gemini receives the blocks as parts of its system instruction and ignores `cache`.
+
+`effort` is optional: `high` or `xhigh` (anything else is a 422), the Anthropic thinking effort for this call; left out, the endpoint's own from `config.py` (`high` on `/chat/complete`). It is not a model choice. On an endpoint whose provider is not Anthropic, `effort` is a 422.
 
 `tools` may be omitted or empty. `tool_choice` is required: `auto` lets the model think and write before, alongside, or instead of a tool call; `any` forces a tool call every turn, which leaves no room to think (use it for one-shot structured extraction, not agent loops).
 
@@ -145,7 +150,7 @@ Response:
 }
 ```
 
-`stop_reason`: `end_turn` | `tool_use` | `max_tokens` | `error`. `content` keeps the provider's block order: thinking (Anthropic adaptive thinking requested with `display: "summarized"`, since current Claude models return empty thinking text by default; or Gemini thought summaries), text and tool calls, in one turn. On Anthropic, the last message block is a five-minute prompt-cache breakpoint, so an agent loop resending its history pays cache-read price for everything up to the previous step; the system prompt (its last block: the agent prompt on `/chat/agent`, `system` alone on `/chat/complete`) and the `cache_breakpoint` turn are one-hour breakpoints, so the next loop reads the tools, the system and its shared transcript instead of rewriting them; a request has at most three breakpoints, under Anthropic's limit of four. `input_tokens` counts only the uncached remainder.
+`stop_reason`: `end_turn` | `tool_use` | `max_tokens` | `error`. `content` keeps the provider's block order: thinking (Anthropic adaptive thinking requested with `display: "summarized"`, since current Claude models return empty thinking text by default; or Gemini thought summaries), text and tool calls, in one turn. On Anthropic, the last message block is a five-minute prompt-cache breakpoint, so an agent loop resending its history pays cache-read price for everything up to the previous step; the system prompt (the blocks marked `cache`, else its last block) and the `cache_breakpoint` turn are one-hour breakpoints, so the next loop reads the tools, the system and its shared transcript instead of rewriting them; a request has at most four breakpoints (two system blocks, the turn, the newest message), Anthropic's limit. `input_tokens` counts only the uncached remainder.
 
 ### Chat streams
 

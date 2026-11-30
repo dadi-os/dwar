@@ -92,7 +92,7 @@ class GeminiAdapter:
     def complete(
         self, request: ChatRequest, agent_block: str | None
     ) -> ChatResponse:
-        parts = [genai_types.Part.from_text(text=request.system)]
+        parts = [genai_types.Part.from_text(text=text) for text, _ in request.system_texts()]
         if agent_block is not None:
             parts.append(genai_types.Part.from_text(text=agent_block))
         config_kwargs: dict[str, Any] = {

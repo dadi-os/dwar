@@ -14,6 +14,21 @@ class _Model(BaseModel):
 
 Provider = Literal["anthropic", "gemini"]
 ToolChoice = Literal["auto", "any"]
+Effort = Literal["high", "xhigh"]
+
+MAX_CACHED_SYSTEM_BLOCKS = 2
+"""How many system blocks a caller may mark `cache`: with the cache_breakpoint turn and the newest
+message that is four breakpoints, Anthropic's limit."""
+
+
+class SystemBlock(_Model):
+    """One block of a system prompt given as a list. `cache` ends a prefix the caller sends unchanged
+    across requests (the shared agent doctrine, an agent's own part): Anthropic keeps a one-hour
+    entry there. When no block of a request is marked, the last one is, as for a plain string."""
+
+    type: Literal["text"]
+    text: str = Field(min_length=1)
+    cache: bool = False
 
 
 class TextBlock(_Model):
@@ -93,16 +108,30 @@ class Usage(_Model):
 
 
 class ChatRequest(_Model):
-    system: str
+    system: str | list[SystemBlock]
+    """A plain string is one block; a list is sent as its blocks, in order (see SystemBlock)."""
     messages: list[Message]
     tools: list[Tool] = Field(default_factory=list)
     tool_choice: ToolChoice
     """auto lets the model think and write before (or instead of) a tool call; any
     forces a tool call on every turn and leaves no room to think.
     """
+    effort: Effort | None = None
+    """Anthropic thinking effort for this call; None is the endpoint's own (config.py)."""
+
+    def system_texts(self) -> list[tuple[str, bool]]:
+        """The system as (text, cache) pairs in order: a plain string is one unmarked pair."""
+        if isinstance(self.system, str):
+            return [(self.system, False)]
+        return [(block.text, block.cache) for block in self.system]
 
     @model_validator(mode="after")
     def check_block_roles(self) -> "ChatRequest":
+        if isinstance(self.system, list):
+            if not self.system:
+                raise ValueError("system must not be an empty list")
+            if sum(block.cache for block in self.system) > MAX_CACHED_SYSTEM_BLOCKS:
+                raise ValueError(f"at most {MAX_CACHED_SYSTEM_BLOCKS} system blocks set cache")
         if sum(message.cache_breakpoint for message in self.messages) > 1:
             raise ValueError("at most one message sets cache_breakpoint")
         for message in self.messages:

@@ -2,7 +2,7 @@
 
 Fields: time (RFC3339), level, service, msg; optional code, request_id,
 method, path, status, duration_ms, and the per-call inference fields (caller,
-route, provider, model, token counts, stop_reason, provider_stop_reason,
+route, provider, model, effort, token counts, stop_reason, provider_stop_reason,
 audio_seconds).
 """
 
@@ -52,6 +52,7 @@ class JsonFormatter(logging.Formatter):
             "route",
             "provider",
             "model",
+            "effort",
             "input_tokens",
             "output_tokens",
             "cache_read_input_tokens",

@@ -145,6 +145,12 @@ def _with_retry(call):
             time.sleep(delay)
 
 
+def _check_effort(endpoint: ChatEndpoint, request: ChatRequest) -> None:
+    """A request's `effort` applies to Anthropic endpoints only; on any other it is a 422."""
+    if request.effort is not None and endpoint.provider != "anthropic":
+        raise DwarError(422, "invalid_request", f"effort applies only to anthropic, not {endpoint.provider}")
+
+
 def complete_agent(request: ChatRequest) -> ChatResponse:
     """Run one agent-loop chat turn on the agent model, with Dwar's agent prompt ahead of the caller's system prompt."""
     return _logged_chat("chat.agent", get_config().chat.agent, request, agent_prompt_block())
@@ -162,6 +168,7 @@ def _logged_chat(
     agent_block: str | None,
 ) -> ChatResponse:
     """Run one chat call with retries on the endpoint's provider and log its usage."""
+    _check_effort(endpoint, request)
     adapter = _chat_adapter(endpoint)
     started = time.perf_counter()
     response = _with_retry(lambda: adapter.complete(request, agent_block))
@@ -170,6 +177,7 @@ def _logged_chat(
         endpoint.provider,
         endpoint.model,
         started,
+        effort=request.effort or endpoint.effort,
         stop_reason=response.stop_reason,
         provider_stop_reason=response.provider_stop_reason,
         **response.usage.model_dump(),
@@ -200,6 +208,7 @@ def _logged_stream(
     other provider is `501 streaming_unsupported`, never a silent non-streaming call."""
     if endpoint.provider != "anthropic":
         raise DwarError(501, "streaming_unsupported", f"{route} streaming is not supported on {endpoint.provider}")
+    _check_effort(endpoint, request)
     adapter = _chat_adapter(endpoint)
     request_id, caller = request_id_var.get(), caller_var.get()
     started = time.perf_counter()
@@ -218,6 +227,7 @@ def _logged_stream(
                 started,
                 request_id=request_id,
                 caller=caller,
+                effort=request.effort or endpoint.effort,
                 stop_reason=response.stop_reason,
                 provider_stop_reason=response.provider_stop_reason,
                 **response.usage.model_dump(),
