@@ -130,7 +130,7 @@ class Config(BaseModel):
 
 CHAT = Chat(
     agent=ChatEndpoint(provider="anthropic", model="claude-haiku-5-5", max_tokens=32768, effort="xhigh"),
-    complete=ChatEndpoint(provider="anthropic", model="claude-haiku-5-5", max_tokens=32768, effort="high"),
+    complete=ChatEndpoint(provider="anthropic", model="claude-haiku-5-5", max_tokens=32768, effort="xhigh"),
 )
 
 EMBED = Embed(

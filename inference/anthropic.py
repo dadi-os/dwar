@@ -94,7 +94,7 @@ class AnthropicAdapter:
             "model": self._model,
             "max_tokens": self._max_tokens,
             "thinking": {"type": "adaptive", "display": "summarized"},
-            "output_config": {"effort": request.effort or self._effort},
+            "output_config": {"effort": self._effort},
             "system": _system(request, agent_block),
             "messages": _with_breakpoints(_shape_history(request.messages)),
         }

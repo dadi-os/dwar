@@ -1,6 +1,6 @@
 # Dwar
 
-Stateless inference gateway for dadi. It takes a request, calls a model provider, returns a normalized response (or relays the provider's stream of it), and keeps nothing. Every chat caller uses `/chat/complete` (Hath's agent steps on `/chat/complete/stream` with `effort: "xhigh"` and its own agent doctrine as a cached system block; its router, Nas helpers, Yaad and Ghar on the plain route); the other routes serve embeddings, images, speech and web tools. It lives on the private mesh and must never be published to a host interface.
+Stateless inference gateway for dadi. It takes a request, calls a model provider, returns a normalized response (or relays the provider's stream of it), and keeps nothing. Every chat caller uses `/chat/complete` (Hath's agent steps on `/chat/complete/stream` with its own agent doctrine as a cached system block; its router, Nas helpers, Yaad and Ghar on the plain route); the other routes serve embeddings, images, speech and web tools. It lives on the private mesh and must never be published to a host interface.
 
 ## Dependencies
 
@@ -84,7 +84,7 @@ See nas README for the shared infra catalog.
 | --- | --- | --- |
 | `GET` | `/health` | |
 | `POST` | `/chat/agent` | deprecated: `/chat/complete` plus `prompts/agent.txt`, effort `xhigh` |
-| `POST` | `/chat/complete` | Claude Haiku 5.5, effort `high` unless the request sets `effort` |
+| `POST` | `/chat/complete` | Claude Haiku 5.5, effort `xhigh` |
 | `POST` | `/chat/agent/stream` | deprecated: `/chat/agent`, relayed as Server-Sent Events |
 | `POST` | `/chat/complete/stream` | `/chat/complete`, relayed as Server-Sent Events |
 | `POST` | `/embed` | OpenAI text-embedding-3-small |
@@ -94,11 +94,13 @@ See nas README for the shared infra catalog.
 | `POST` | `/web/search` | Claude Haiku 5.5 with web search (Hath's web tools) |
 | `POST` | `/web/fetch` | Fetches public pages as text (Hath's web tools) |
 
-Unknown top-level fields are a 422. There is no model, temperature, or provider field on any request.
+Unknown top-level fields are a 422. There is no model, effort, temperature, or provider field on any request.
 
 ### Chat
 
-`/chat/complete` sends the caller's `system` as the whole instruction. `/chat/agent` and `/chat/agent/stream` are **deprecated** and go once Hath sends its agent steps to `/chat/complete/stream`: they append Dwar's agent prompt (`prompts/agent.txt`) to `system` as a last, cached block and default to effort `xhigh`, which a `/chat/complete` request with `system: [{type: "text", text: <system>}, {type: "text", text: <agent prompt>, cache: true}]` and `effort: "xhigh"` reproduces exactly (`tests/test_system_blocks.py`).
+`/chat/complete` sends the caller's `system` as the whole instruction. `/chat/agent` and `/chat/agent/stream` are **deprecated** and go once Hath sends its agent steps to `/chat/complete/stream`: they append Dwar's agent prompt (`prompts/agent.txt`) to `system` as a last, cached block at effort `xhigh`, which a `/chat/complete` request with `system: [{type: "text", text: <system>}, {type: "text", text: <agent prompt>, cache: true}]` reproduces exactly (`tests/test_system_blocks.py`).
+
+Effort is Dwar's, not the caller's: `config.py` sets one effort for the chat endpoint, `xhigh`, the agent loop's, so agent steps are unchanged. Yaad, Ghar, Nas's helpers and Hath's router, which ran at `high`, now run at `xhigh` too; if that costs too much latency or money it is a one-line change to `chat.complete` in `config.py`. The `inference` line records the configured effort.
 
 Chat endpoints share this body:
 
@@ -115,14 +117,11 @@ Chat endpoints share this body:
       "input_schema": { "type": "object", "properties": {}, "required": [] }
     }
   ],
-  "tool_choice": "auto",
-  "effort": "high"
+  "tool_choice": "auto"
 }
 ```
 
 `system` is a string, or a list of text blocks sent in order: `[{ "type": "text", "text": "...", "cache": true }]` (non-empty text; at most two blocks set `cache`, so with the `cache_breakpoint` turn and the newest message a request stays within Anthropic's four breakpoints). A block with `cache: true` ends a prefix the caller resends unchanged across requests, and gets a one-hour cache entry; when no block is marked, the last block gets it if it has text, which is exactly how a plain string has always been sent. Gemini receives the blocks as parts of its system instruction and ignores `cache`.
-
-`effort` is optional: `high` or `xhigh` (anything else is a 422), the Anthropic thinking effort for this call; left out, the endpoint's own from `config.py` (`high` on `/chat/complete`). It is not a model choice. On an endpoint whose provider is not Anthropic, `effort` is a 422.
 
 `tools` may be omitted or empty. `tool_choice` is required: `auto` lets the model think and write before, alongside, or instead of a tool call; `any` forces a tool call every turn, which leaves no room to think (use it for one-shot structured extraction, not agent loops).
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from config import ChatEndpoint, get_config
+from config import get_config
 from inference.anthropic import AnthropicAdapter
 from inference.types import ChatRequest, ChatResponse, TextBlock, Usage
 from prompts import agent_prompt_block
@@ -23,26 +23,22 @@ def _request(**fields) -> ChatRequest:
 
 
 def test_a_plain_string_renders_as_before() -> None:
-    kwargs = _adapter("high")._kwargs(_request(system="sys"), None)
+    kwargs = _adapter("xhigh")._kwargs(_request(system="sys"), None)
     assert kwargs["system"] == [{"type": "text", "text": "sys", "cache_control": ONE_HOUR}]
-    assert kwargs["output_config"] == {"effort": "high"}
 
-    empty = _adapter("high")._kwargs(_request(system=""), None)
+    empty = _adapter("xhigh")._kwargs(_request(system=""), None)
     assert empty["system"] == [{"type": "text", "text": ""}]
 
 
-def test_complete_with_xhigh_and_the_doctrine_as_a_cached_block_is_exactly_the_old_agent_call() -> None:
+def test_complete_with_the_doctrine_as_a_cached_block_is_exactly_the_old_agent_call() -> None:
     hath_system = "system.md\n\ncharter\n\nlineage\n\ndirectory"
     old = _adapter(get_config().chat.agent.effort)._kwargs(_request(system=hath_system), agent_prompt_block())
     new = _adapter(get_config().chat.complete.effort)._kwargs(
-        _request(
-            system=[{"type": "text", "text": hath_system}, {"type": "text", "text": agent_prompt_block(), "cache": True}],
-            effort="xhigh",
-        ),
+        _request(system=[{"type": "text", "text": hath_system}, {"type": "text", "text": agent_prompt_block(), "cache": True}]),
         None,
     )
     assert new == old
-    assert old["output_config"] == {"effort": "xhigh"}
+    assert new["output_config"] == {"effort": "xhigh"}, "the chat endpoint's configured effort"
     assert get_config().chat.agent.model == get_config().chat.complete.model
     assert get_config().chat.agent.max_tokens == get_config().chat.complete.max_tokens
 
@@ -79,22 +75,21 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
 @pytest.mark.parametrize(
     "fields",
     [
-        {"system": "s", "effort": "max"},
-        {"system": "s", "effort": "low"},
+        {"system": "s", "effort": "xhigh"},
         {"system": []},
         {"system": [{"type": "text", "text": ""}]},
         {"system": [{"type": "text", "text": "a", "cache": True, "ttl": "1h"}]},
         {"system": [{"type": "text", "text": t, "cache": True} for t in "abc"]},
     ],
 )
-def test_bad_effort_or_system_blocks_are_invalid_requests(client: TestClient, fields: dict) -> None:
+def test_an_effort_field_or_bad_system_blocks_are_invalid_requests(client: TestClient, fields: dict) -> None:
     for path in ("/chat/complete", "/chat/complete/stream"):
         response = client.post(path, json={"tool_choice": "auto", "messages": MESSAGES, **fields})
         assert response.status_code == 422, (path, fields)
         assert response.json()["error"]["type"] == "invalid_request"
 
 
-def test_effort_reaches_the_adapter_and_the_inference_line(
+def test_system_blocks_reach_the_adapter_and_the_inference_line_records_the_configured_effort(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     seen: list[ChatRequest] = []
@@ -114,18 +109,8 @@ def test_effort_reaches_the_adapter_and_the_inference_line(
     caplog.set_level("INFO", logger="dwar")
 
     blocks = [{"type": "text", "text": "own"}, {"type": "text", "text": "doctrine", "cache": True}]
-    assert client.post("/chat/complete", json={"tool_choice": "auto", "messages": MESSAGES, "system": blocks, "effort": "xhigh"}).status_code == 200
-    assert client.post("/chat/complete", json={"tool_choice": "auto", "messages": MESSAGES, "system": "s"}).status_code == 200
+    assert client.post("/chat/complete", json={"tool_choice": "auto", "messages": MESSAGES, "system": blocks}).status_code == 200
 
-    assert seen[0].effort == "xhigh"
     assert seen[0].system_texts() == [("own", False), ("doctrine", True)]
-    assert seen[1].effort is None
     lines = [r for r in caplog.records if r.getMessage() == "inference"]
-    assert [(line.route, line.effort) for line in lines] == [("chat.complete", "xhigh"), ("chat.complete", "high")]
-
-
-def test_effort_on_a_non_anthropic_endpoint_is_invalid(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(get_config().chat, "complete", ChatEndpoint(provider="gemini", model="g", max_tokens=10, effort=None))
-    response = client.post("/chat/complete", json={"tool_choice": "auto", "messages": MESSAGES, "system": "s", "effort": "xhigh"})
-    assert response.status_code == 422
-    assert "effort applies only to anthropic" in response.json()["error"]["message"]
+    assert [(line.route, line.effort) for line in lines] == [("chat.complete", "xhigh")]

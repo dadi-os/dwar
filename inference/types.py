@@ -14,7 +14,6 @@ class _Model(BaseModel):
 
 Provider = Literal["anthropic", "gemini"]
 ToolChoice = Literal["auto", "any"]
-Effort = Literal["high", "xhigh"]
 
 MAX_CACHED_SYSTEM_BLOCKS = 2
 """How many system blocks a caller may mark `cache`: with the cache_breakpoint turn and the newest
@@ -116,8 +115,6 @@ class ChatRequest(_Model):
     """auto lets the model think and write before (or instead of) a tool call; any
     forces a tool call on every turn and leaves no room to think.
     """
-    effort: Effort | None = None
-    """Anthropic thinking effort for this call; None is the endpoint's own (config.py)."""
 
     def system_texts(self) -> list[tuple[str, bool]]:
         """The system as (text, cache) pairs in order: a plain string is one unmarked pair."""
