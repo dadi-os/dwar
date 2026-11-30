@@ -58,15 +58,28 @@ class ToolUseBlock(_Model):
     """Opaque provider state (Gemini thought signatures). Round-trip unchanged."""
 
 
+class ImageBlock(_Model):
+    """A native image the model sees: base64 `data` with no data-URL prefix. The HTTP contract
+    validates media type, base64 and size; adapters normalize it for their provider."""
+
+    type: Literal["image"]
+    media_type: str
+    data: str
+
+
+ToolResultContent = Annotated[Union[TextBlock, ImageBlock], Field(discriminator="type")]
+
+
 class ToolResultBlock(_Model):
     type: Literal["tool_result"]
     tool_use_id: str
-    content: str
+    content: str | list[ToolResultContent]
+    """A plain string, or text and image blocks."""
     is_error: bool = False
 
 
 ContentBlock = Annotated[
-    Union[TextBlock, ThinkingBlock, RedactedThinkingBlock, ToolUseBlock, ToolResultBlock],
+    Union[TextBlock, ImageBlock, ThinkingBlock, RedactedThinkingBlock, ToolUseBlock, ToolResultBlock],
     Field(discriminator="type"),
 ]
 
@@ -76,6 +89,7 @@ ResponseBlock = Annotated[
 ]
 
 _ASSISTANT_ONLY = {"thinking", "redacted_thinking", "tool_use"}
+_USER_ONLY = {"tool_result", "image"}
 
 
 class Message(_Model):
@@ -139,8 +153,8 @@ class ChatRequest(_Model):
             for block in message.content:
                 if block.type in _ASSISTANT_ONLY and message.role != "assistant":
                     raise ValueError(f"{block.type} blocks appear only in assistant messages")
-                if block.type == "tool_result" and message.role != "user":
-                    raise ValueError("tool_result blocks appear only in user messages")
+                if block.type in _USER_ONLY and message.role != "user":
+                    raise ValueError(f"{block.type} blocks appear only in user messages")
         return self
 
 

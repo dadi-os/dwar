@@ -12,12 +12,13 @@ from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 
 from errors import DwarError, TransportError
-from inference.history import is_foreign, merge_turns, thinking_as_text
+from inference.history import is_foreign, merge_turns, result_as_text, thinking_as_text
 from inference.types import (
     ChatRequest,
     ChatResponse,
     CreateResult,
     DescribeResult,
+    ImageBlock,
     Message,
     RedactedThinkingBlock,
     ResponseBlock,
@@ -343,6 +344,10 @@ def _to_parts(message: Message, names_by_id: dict[str, str]) -> list[genai_types
                 parts.append(
                     _signed(genai_types.Part(text=block.thinking, thought=True), block.signature)
                 )
+        elif isinstance(block, ImageBlock):
+            parts.append(
+                genai_types.Part.from_bytes(data=base64.b64decode(block.data), mime_type=block.media_type)
+            )
         elif isinstance(block, RedactedThinkingBlock):
             continue
         elif isinstance(block, ToolUseBlock):
@@ -366,9 +371,16 @@ def _to_parts(message: Message, names_by_id: dict[str, str]) -> list[genai_types
                     "invalid_request",
                     f"tool_result {block.tool_use_id} has no matching tool_use",
                 )
-            response = (
-                {"error": block.content} if block.is_error else {"result": block.content}
-            )
+            if not isinstance(block.content, str) and any(
+                isinstance(part, ImageBlock) for part in block.content
+            ):
+                raise DwarError(
+                    501,
+                    "image_unsupported",
+                    f"tool_result {block.tool_use_id} holds an image, which Gemini chat does not support",
+                )
+            text = result_as_text(block.content)
+            response = {"error": text} if block.is_error else {"result": text}
             parts.append(
                 genai_types.Part(
                     function_response=genai_types.FunctionResponse(

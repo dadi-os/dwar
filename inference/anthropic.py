@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Iterator
 from typing import Any
 
@@ -10,10 +11,12 @@ import httpx2
 
 from errors import DwarError, TransportError
 from inference.history import foreign_turns_as_text, merge_turns
+from inference.images import b64, normalize_for_anthropic
 from inference.types import (
     ChatRequest,
     ChatResponse,
     ContentBlock,
+    ImageBlock,
     Message,
     RedactedThinkingBlock,
     ResponseBlock,
@@ -292,6 +295,8 @@ def _to_message(message: Message) -> dict[str, Any]:
 def _to_block(block: ContentBlock) -> dict[str, Any]:
     if isinstance(block, TextBlock):
         return {"type": "text", "text": block.text}
+    if isinstance(block, ImageBlock):
+        return _to_image(block)
     if isinstance(block, ThinkingBlock):
         if block.signature is None:
             raise DwarError(422, "invalid_request", "anthropic thinking block is missing its signature")
@@ -305,11 +310,22 @@ def _to_block(block: ContentBlock) -> dict[str, Any]:
             "name": block.name,
             "input": block.input,
         }
+    content = (
+        block.content
+        if isinstance(block.content, str)
+        else [_to_block(part) for part in block.content]
+    )
     payload: dict[str, Any] = {
         "type": "tool_result",
         "tool_use_id": block.tool_use_id,
-        "content": block.content,
+        "content": content,
     }
     if block.is_error:
         payload["is_error"] = True
     return payload
+
+
+def _to_image(block: ImageBlock) -> dict[str, Any]:
+    """_to_image is the Anthropic image block for `block`, normalized to Anthropic's image limits."""
+    data, media_type = normalize_for_anthropic(base64.b64decode(block.data), block.media_type)
+    return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64(data)}}

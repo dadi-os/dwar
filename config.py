@@ -58,6 +58,17 @@ class ImageDescribe(BaseModel):
     allowed_media_types: tuple[str, ...]
 
 
+class ImageChat(BaseModel):
+    """Native images in chat messages: the largest decoded image Dwar accepts, and the limits the
+    Anthropic adapter normalizes to (inference/images.py): Anthropic rejects images over 5 MB and
+    downscales them above about 1568 px on the long edge."""
+
+    max_bytes: int
+    provider_max_edge: int
+    provider_max_bytes: int
+    jpeg_quality: int
+
+
 class ImageCreate(BaseModel):
     provider: Literal["gemini"]
     model: str
@@ -109,6 +120,7 @@ class Chat(BaseModel):
 class Image(BaseModel):
     describe: ImageDescribe
     create: ImageCreate
+    chat: ImageChat
 
 
 class Speech(BaseModel):
@@ -143,12 +155,13 @@ IMAGE = Image(
     describe=ImageDescribe(
         provider="gemini",
         model="gemini-3.6-flash",
-        max_tokens=2048,
+        max_tokens=8192,
         max_bytes=10_485_760,
         max_prompt_length=4000,
         allowed_media_types=("image/jpeg", "image/png", "image/webp", "image/gif"),
     ),
     create=ImageCreate(provider="gemini", model="gemini-3.1-flash-image", max_prompt_length=4000),
+    chat=ImageChat(max_bytes=10_485_760, provider_max_edge=1568, provider_max_bytes=3_500_000, jpeg_quality=85),
 )
 
 SPEECH = Speech(

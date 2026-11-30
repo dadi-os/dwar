@@ -18,7 +18,7 @@ dwar/
   logutil.py          JSON logging (nas contract)
   errors.py           DwarError / TransportError
   prompts.py          prompt loader (image describe instruction)
-  inference/          provider adapters
+  inference/          provider adapters; images.py normalizes chat images
   routers/v1/         HTTP routes + schemas
   prompts/            prompt text (describe.txt)
   tests/              pytest behavior suite
@@ -74,6 +74,8 @@ HTTP errors: `{ "error": { "type": "<code>", "message": "..." } }`.
 | `upstream_unreachable` | Provider connection failure after retries |
 | `rate_limit` | Provider 429 after retries |
 | `provider` | Non-retryable provider error |
+| `invalid_image` | Chat image data that is valid base64 but not a decodable image (422) |
+| `image_unsupported` | An image block the chat provider cannot take, e.g. inside a Gemini tool result (501) |
 | `streaming_unsupported` | A `/stream` route on an endpoint whose provider has no stream adapter (501) |
 
 See nas README for the shared infra catalog.
@@ -123,9 +125,21 @@ Chat endpoints share this body:
 
 `tools` may be omitted or empty. `tool_choice` is required: `auto` lets the model think and write before, alongside, or instead of a tool call; `any` forces a tool call every turn, which leaves no room to think (use it for one-shot structured extraction, not agent loops).
 
-Message `content` is a string or a list of `text` / `thinking` / `redacted_thinking` / `tool_use` / `tool_result` blocks. `thinking`, `redacted_thinking` and `tool_use` only on `assistant`; `tool_result` only on `user`. An assistant message may carry `provider` (`anthropic` | `gemini`) naming who produced it; send back exactly what a response returned, with its `provider`. At most one message may set `cache_breakpoint: true` to end a prefix the caller resends unchanged across loops (Hath marks the transcript a wake starts from); a merged turn carries the mark.
+Message `content` is a string or a list of `text` / `image` / `thinking` / `redacted_thinking` / `tool_use` / `tool_result` blocks. `thinking`, `redacted_thinking` and `tool_use` only on `assistant`; `tool_result` only on `user`. An assistant message may carry `provider` (`anthropic` | `gemini`) naming who produced it; send back exactly what a response returned, with its `provider`. At most one message may set `cache_breakpoint: true` to end a prefix the caller resends unchanged across loops (Hath marks the transcript a wake starts from); a merged turn carries the mark.
 
 Each adapter replays its own provider's turns verbatim — thinking and signatures included, as Anthropic requires inside a tool loop — and translates the other provider's turns: Anthropic sees them as labelled text (`[other model thinking]`, `[other model called <tool>] {…}`, and the matching results), Gemini sees the other provider's thinking as labelled text and its tool calls as function calls carrying Google's `skip_thought_signature_validator` placeholder signature. Consecutive same-role turns are merged (tool results first); an assistant turn that opens with thinking stays whole behind a `[continue]` user turn.
+
+#### Images
+
+Agents see images natively. An `image` block is `{ "type": "image", "media_type": "image/jpeg" | "image/png" | "image/webp" | "image/gif", "data": "<base64, no data-URL prefix>" }`. It is allowed in `user` messages and inside tool results, never in `assistant` messages. A `tool_result`'s `content` is a string (as before) or a list of `text` and `image` blocks only.
+
+Validation (422 `invalid_request`, the message names the block, e.g. `messages[2].content[0].content[1]`): the media type must be one of the four above, `data` must be non-empty valid base64, and the decoded image at most 10 MiB (`IMAGE.chat.max_bytes` in `config.py`). Data that is valid base64 but not a decodable image is `invalid_image` (422).
+
+Anthropic takes at most 5 MB per image and downsizes above about 1568 px on the long edge, so the adapter normalizes each image (`inference/images.py`). An image with a long edge of at most 1568 px, a decoded size of at most 3.5 MB, no EXIF rotation and content matching its media type is sent byte for byte. Any other is re-encoded: EXIF orientation applied, first frame only (GIF, WebP), long edge downscaled to 1568 px with Lanczos resampling, then PNG when it has transparency or when it is a PNG that stays under 3.5 MB, else JPEG at quality 85. The output depends only on the input bytes, so the prompt prefix stays identical across requests and the prompt cache keeps hitting.
+
+Gemini chat takes user-message images as inline data and rejects an image inside a tool result with `501 image_unsupported`. A tool result that holds images, replayed to the other provider as labelled text, reads `[image: image/png, 123 KB]` in place of each image.
+
+`/image/describe` and `/image/create` are standalone plumbing: chat does not use them.
 
 Response:
 

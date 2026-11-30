@@ -48,15 +48,29 @@ class ToolUseBlock(_Contract):
     """Opaque provider state (Gemini thought signatures). Round-trip unchanged."""
 
 
+class ImageBlock(_Contract):
+    """A native image: base64 `data` with no data-URL prefix, validated like `/image/describe`'s
+    (allowed media type, valid base64, at most `IMAGE.chat.max_bytes` decoded). Allowed in user
+    messages and inside tool results, never in assistant messages."""
+
+    type: Literal["image"]
+    media_type: str
+    data: str
+
+
+ToolResultContent = Annotated[Union[TextBlock, ImageBlock], Field(discriminator="type")]
+
+
 class ToolResultBlock(_Contract):
     type: Literal["tool_result"]
     tool_use_id: str
-    content: str
+    content: str | list[ToolResultContent]
+    """A plain string, or text and image blocks."""
     is_error: bool = False
 
 
 ContentBlock = Annotated[
-    Union[TextBlock, ThinkingBlock, RedactedThinkingBlock, ToolUseBlock, ToolResultBlock],
+    Union[TextBlock, ImageBlock, ThinkingBlock, RedactedThinkingBlock, ToolUseBlock, ToolResultBlock],
     Field(discriminator="type"),
 ]
 
@@ -66,6 +80,7 @@ ResponseBlock = Annotated[
 ]
 
 _ASSISTANT_ONLY = {"thinking", "redacted_thinking", "tool_use"}
+_USER_ONLY = {"tool_result", "image"}
 
 
 class Message(_Contract):
@@ -124,16 +139,23 @@ class ChatRequest(_Contract):
                 raise ValueError("at most 2 system blocks set cache")
         if sum(message.cache_breakpoint for message in self.messages) > 1:
             raise ValueError("at most one message sets cache_breakpoint")
-        for message in self.messages:
+        for index, message in enumerate(self.messages):
             if message.role != "assistant" and message.provider is not None:
                 raise ValueError("provider appears only on assistant messages")
             if isinstance(message.content, str):
                 continue
-            for block in message.content:
+            for block_index, block in enumerate(message.content):
                 if block.type in _ASSISTANT_ONLY and message.role != "assistant":
                     raise ValueError(f"{block.type} blocks appear only in assistant messages")
-                if block.type == "tool_result" and message.role != "user":
-                    raise ValueError("tool_result blocks appear only in user messages")
+                if block.type in _USER_ONLY and message.role != "user":
+                    raise ValueError(f"{block.type} blocks appear only in user messages")
+                where = f"messages[{index}].content[{block_index}]"
+                if isinstance(block, ImageBlock):
+                    _check_chat_image(block, where)
+                elif isinstance(block, ToolResultBlock) and not isinstance(block.content, str):
+                    for result_index, part in enumerate(block.content):
+                        if isinstance(part, ImageBlock):
+                            _check_chat_image(part, f"{where}.content[{result_index}]")
         return self
 
 
@@ -183,7 +205,7 @@ class MediaBlob(_Contract):
 
 
 def _check_media(
-    blob: MediaBlob, *, allowed: tuple[str, ...], max_bytes: int, field: str
+    blob: MediaBlob | ImageBlock, *, allowed: tuple[str, ...], max_bytes: int, field: str
 ) -> None:
     if blob.media_type not in allowed:
         raise ValueError(f"{field}.media_type is not an allowed type")
@@ -195,6 +217,16 @@ def _check_media(
         raise ValueError(f"{field}.data must not be empty")
     if len(raw) > max_bytes:
         raise ValueError(f"{field} exceeds max size of {max_bytes} bytes")
+
+
+def _check_chat_image(image: ImageBlock, field: str) -> None:
+    """_check_chat_image validates one chat image against the describe media types and the chat size cap."""
+    _check_media(
+        image,
+        allowed=get_config().image.describe.allowed_media_types,
+        max_bytes=get_config().image.chat.max_bytes,
+        field=field,
+    )
 
 
 class DescribeRequest(_Contract):

@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 
+from inference.images import image_placeholder
 from inference.types import (
     ContentBlock,
+    ImageBlock,
     Message,
     Provider,
     TextBlock,
@@ -73,6 +75,17 @@ def foreign_turns_as_text(
     return out
 
 
+def result_as_text(content: str | list[TextBlock | ImageBlock]) -> str:
+    """result_as_text flattens a tool result's content to text: a string as is, a list as its text
+    blocks with a short placeholder for each image."""
+    if isinstance(content, str):
+        return content
+    return "\n".join(
+        block.text if isinstance(block, TextBlock) else image_placeholder(block.media_type, block.data)
+        for block in content
+    )
+
+
 def _assistant_as_text(message: Message, foreign_calls: dict[str, tuple[str, str]]) -> str:
     """_assistant_as_text flattens one foreign assistant turn to labelled text and
     records its tool call ids in foreign_calls so their results follow suit."""
@@ -101,7 +114,9 @@ def _results_as_text(
         if isinstance(block, ToolResultBlock) and block.tool_use_id in foreign_calls:
             label, name = foreign_calls[block.tool_use_id]
             status = "error" if block.is_error else "result"
-            out.append(TextBlock(type="text", text=f"[{label} {name} {status}]\n{block.content}"))
+            out.append(
+                TextBlock(type="text", text=f"[{label} {name} {status}]\n{result_as_text(block.content)}")
+            )
         else:
             out.append(block)
     return out
