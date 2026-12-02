@@ -220,18 +220,25 @@ def _to_response(response: Any) -> ChatResponse:
             )
 
     stop = _STOP_REASONS.get(response.stop_reason or "", "error")
-    usage = response.usage
     return ChatResponse(
         provider="anthropic",
         content=content,
         stop_reason=stop,
         provider_stop_reason=response.stop_reason,
-        usage=Usage(
-            input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens,
-            cache_read_input_tokens=usage.cache_read_input_tokens or 0,
-            cache_creation_input_tokens=usage.cache_creation_input_tokens or 0,
-        ),
+        usage=_usage_of(response.usage),
+    )
+
+
+def _usage_of(usage: Any) -> Usage:
+    """_usage_of normalizes Anthropic usage, with cache_creation split by entry lifetime (0 when absent)."""
+    split = getattr(usage, "cache_creation", None)
+    return Usage(
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cache_read_input_tokens=usage.cache_read_input_tokens or 0,
+        cache_creation_input_tokens=usage.cache_creation_input_tokens or 0,
+        ephemeral_5m_input_tokens=getattr(split, "ephemeral_5m_input_tokens", 0) or 0,
+        ephemeral_1h_input_tokens=getattr(split, "ephemeral_1h_input_tokens", 0) or 0,
     )
 
 
@@ -249,20 +256,21 @@ def _with_breakpoints(messages: list[Message]) -> list[dict[str, Any]]:
     rendered = [_to_message(message) for message in messages]
     for index, message in enumerate(messages):
         if message.cache_breakpoint:
-            rendered[index] = _cached(rendered[index], _LONG_LIVED)
-    if messages and not messages[-1].cache_breakpoint:
+            rendered[index] = _cached(rendered[index], _LONG_LIVED, message._cache_through)
+    if messages and (not messages[-1].cache_breakpoint or messages[-1]._cache_through is not None):
         rendered[-1] = _cached(rendered[-1], _SHORT_LIVED)
     return rendered
 
 
-def _cached(message: dict[str, Any], cache_control: dict[str, str]) -> dict[str, Any]:
-    """_cached returns `message` with `cache_control` on its last block."""
+def _cached(message: dict[str, Any], cache_control: dict[str, str], through: int | None = None) -> dict[str, Any]:
+    """_cached returns `message` with `cache_control` on its block number `through` - 1, default the last.
+    Turns folded in behind a marked turn (the wake header) stay after the mark."""
     content = message["content"]
     if isinstance(content, str):
         blocks: list[dict[str, Any]] = [{"type": "text", "text": content}]
     else:
         blocks = [dict(block) for block in content]
-    blocks[-1]["cache_control"] = cache_control
+    blocks[-1 if through is None else through - 1]["cache_control"] = cache_control
     return {"role": message["role"], "content": blocks}
 
 

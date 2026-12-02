@@ -131,7 +131,8 @@ def merge_turns(messages: list[Message], *, split_before_thinking: bool) -> list
     provider state. With split_before_thinking, an assistant turn that opens
     with thinking is also kept whole behind a CONTINUE turn (Anthropic wants
     thinking to lead the turn it belongs to). A merged turn keeps the
-    cache_breakpoint mark of any turn folded into it.
+    cache_breakpoint mark of any turn folded into it, placed after the last block of the marked
+    turn so a turn folded in behind it (a volatile header) stays outside the cached prefix.
     """
     out: list[Message] = []
     for message in messages:
@@ -152,22 +153,50 @@ def merge_turns(messages: list[Message], *, split_before_thinking: bool) -> list
                 out.append(Message(role="user", content=CONTINUE))
                 out.append(message)
                 continue
+            blocks, stable = _fold(prev, message)
             out[-1] = Message(
                 role="assistant",
-                content=_blocks(prev) + _blocks(message),
+                content=blocks,
                 provider=prev.provider,
                 cache_breakpoint=prev.cache_breakpoint or message.cache_breakpoint,
             )
+            _keep_mark(out[-1], blocks, stable)
             continue
-        blocks = _blocks(prev) + _blocks(message)
+        blocks, stable = _fold(prev, message)
         results = [b for b in blocks if isinstance(b, ToolResultBlock)]
         rest = [b for b in blocks if not isinstance(b, ToolResultBlock)]
+        ordered = [*results, *rest]
         out[-1] = Message(
             role="user",
-            content=[*results, *rest],
+            content=ordered,
             cache_breakpoint=prev.cache_breakpoint or message.cache_breakpoint,
         )
+        _keep_mark(out[-1], ordered, stable)
     return out
+
+
+def _fold(prev: Message, message: Message) -> tuple[list[ContentBlock], set[int]]:
+    """_fold joins two turns' blocks and returns the ids of the blocks at or before the
+    cache_breakpoint mark: the stable part a marked turn ends, which turns folded after it must not
+    move the mark past."""
+    first, second = _blocks(prev), _blocks(message)
+    stable: set[int] = set()
+    if prev.cache_breakpoint:
+        stable.update(id(b) for b in first[: _through(prev, first)])
+    elif message.cache_breakpoint:
+        stable.update(id(b) for b in first)
+        stable.update(id(b) for b in second[: _through(message, second)])
+    return first + second, stable
+
+
+def _through(message: Message, blocks: list[ContentBlock]) -> int:
+    return len(blocks) if message._cache_through is None else message._cache_through
+
+
+def _keep_mark(merged: Message, blocks: list[ContentBlock], stable: set[int]) -> None:
+    """_keep_mark records where the merged turn's mark goes: after its last stable block."""
+    if stable:
+        merged._cache_through = max(i for i, b in enumerate(blocks) if id(b) in stable) + 1
 
 
 def _blocks(message: Message) -> list[ContentBlock]:

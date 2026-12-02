@@ -2,7 +2,7 @@
 
 from typing import Annotated, Any, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 StopReason = Literal["end_turn", "tool_use", "max_tokens", "error"]
 Role = Literal["user", "assistant"]
@@ -105,6 +105,9 @@ class Message(_Model):
     flight. Adapters that cache by prefix keep a long-lived entry here; merging or
     translating the turn carries the mark onto the turn it lands in.
     """
+    _cache_through: int | None = PrivateAttr(default=None)
+    """Set by merge_turns when later turns were folded into a marked turn: the count of leading
+    blocks that are the stable part, so the mark lands on block `_cache_through - 1`. None is the last block."""
 
 
 class Tool(_Model):
@@ -118,6 +121,9 @@ class Usage(_Model):
     output_tokens: int
     cache_read_input_tokens: int
     cache_creation_input_tokens: int
+    ephemeral_5m_input_tokens: int = 0
+    ephemeral_1h_input_tokens: int = 0
+    """Split of cache_creation_input_tokens by entry lifetime (one-hour writes cost more)."""
 
 
 class ChatRequest(_Model):

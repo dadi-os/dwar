@@ -397,8 +397,8 @@ def test_anthropic_keeps_a_long_lived_entry_on_the_cache_breakpoint_turn() -> No
     hour = {"type": "ephemeral", "ttl": "1h"}
     assert sent["system"][-1]["cache_control"] == hour
     messages = sent["messages"]
-    assert "cache_control" not in messages[0]["content"][0]
-    assert messages[0]["content"][1]["cache_control"] == hour
+    assert messages[0]["content"][0]["cache_control"] == hour
+    assert "cache_control" not in messages[0]["content"][1]
     assert messages[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
 
 
