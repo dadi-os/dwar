@@ -35,7 +35,7 @@ from inference.types import (
 _LONG_LIVED = {"type": "ephemeral", "ttl": "1h"}
 """Cache entry for prefixes reused across loops: the system prompt (its last block) and a cache_breakpoint turn.
 
-A request holds at most three breakpoints (system, cache_breakpoint turn, newest message), under Anthropic's limit of four.
+A request holds at most four breakpoints (two system blocks, cache_breakpoint turn, newest message), Anthropic's limit.
 """
 
 _SHORT_LIVED = {"type": "ephemeral"}

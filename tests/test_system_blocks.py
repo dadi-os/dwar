@@ -60,6 +60,29 @@ def test_marked_blocks_get_the_one_hour_entry_and_unmarked_lists_cache_their_las
     assert unmarked["system"] == [{"type": "text", "text": "a"}, {"type": "text", "text": "b", "cache_control": ONE_HOUR}]
 
 
+def test_two_marked_system_blocks_with_the_thread_breakpoints_make_four_cache_controls() -> None:
+    """Hath's agent step: [shared (cache), own (cache)] then a frozen-thread turn and the newest message."""
+    kwargs = _adapter("xhigh")._kwargs(
+        _request(
+            system=[{"type": "text", "text": "shared", "cache": True}, {"type": "text", "text": "own", "cache": True}],
+            messages=[
+                {"role": "user", "content": "old", "cache_breakpoint": True},
+                {"role": "assistant", "content": "mid"},
+                {"role": "user", "content": "new"},
+            ],
+        )
+    )
+    marks = [b["cache_control"] for b in kwargs["system"] if "cache_control" in b]
+    for message in kwargs["messages"]:
+        marks += [b["cache_control"] for b in message["content"] if isinstance(b, dict) and "cache_control" in b]
+    assert marks == [ONE_HOUR, ONE_HOUR, ONE_HOUR, {"type": "ephemeral"}]
+
+
+def test_a_third_marked_system_block_is_refused() -> None:
+    with pytest.raises(ValueError):
+        _request(system=[{"type": "text", "text": t, "cache": True} for t in "abc"])
+
+
 @pytest.fixture()
 def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "")
